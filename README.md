@@ -11,6 +11,8 @@ Converts **REW** EQ filter exports into a loadable **DS18** `.idsp` preset, so
 | `rew_to_idsp.py` | CLI: apply REW filters to one or more output channels |
 | `2027-base.idsp` | the reference tune (kept unmodified as a template) |
 | `mdat2csv.py` | extract freq/phase/IR from REW `.mdat` files |
+| `lincoln_setup.py` | routing + measured crossovers for the 8-channel map |
+| `SYSTEM.md` | equipment, the Oct-9 per-driver sweeps, and why each crossover is where it is |
 | `test/` | throwaway test fixtures |
 
 ## Reading REW `.mdat` files
