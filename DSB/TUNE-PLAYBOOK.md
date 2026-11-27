@@ -682,7 +682,10 @@ perfectly." Smoothing hides exactly the narrow nulls a polarity or timing error 
 > 1828 / 1896**. Fetch with `GET /api/dspcfg`; decode `revert & (1<<path)` for polarity,
 > `-u16/10` for gain, `u16/100` for delay. The vendor app does precisely this — `AP.cs:10426`
 > decodes it into `mDP12ReadFromDsp` and `AP.cs:10187` compares device-read against its own
-> mirror — and `load-tune.ps1` step 4c already decodes byte 1760 to verify the output block.
+> mirror — and `load-tune.ps1` step 4c already decodes byte 1760 to verify the output block
+> (it reads `revert` at **1762** too and fails the load if non-zero — see Q6, corrected
+> 2026-10-25: this project *has* been reading polarity from live reads all along, it just
+> never reported the value when it passed).
 > `src\BridgeServer.cs:1639` says the same thing the comments elsewhere in that file deny.
 >
 > What *is* true: **cmd 11 itself has no ACK and no response payload**, and the bridge's
@@ -709,19 +712,36 @@ perfectly." Smoothing hides exactly the narrow nulls a polarity or timing error 
   outputs.** No inverted path in any file, including the inherited bor8f3/xswmps/ai2/tinker3
   lineage. That is a **file-level** fact. ~~A device-level check is now possible (Q6) — nobody
   has run it, and nothing here decodes `revert` from a live sub-1 read yet.~~
+  **Device-level check run 2026-10-25, offline.** `tune\decode-revert.py` decoded all four
+  memories from two saved live bodies (`evidence\dspcfg-2026-10-16.json`,
+  `evidence\dspcfg-20261020-191911-after-target-crossovers.txt`): **`revert = 0x0000`,
+  `enable = 0x00FF` on every memory, every output non-inverted and unmuted.** The file claim
+  is now confirmed against the device for those two dates. What is still unproven is whether
+  the *wiring* matches the bits — that is the summing run, below.
 - **Within-pair polarity is invisible even to the file.** One `revert` bit covers one *output*,
   but paths 4–7 each drive **two drivers**. A pair wired half backwards reads `revert 0` and
   would measure ~6 dB down with comb filtering across the whole shared band. The measured
   levels of paths 4–7 are all *hot*, not 6 dB down, which argues against it — but that is an
   inference from level, not a measurement of polarity.
 
-**The gap, named.** Everything above resolves with one thing this rig does not have: a
-**summing run** — all outputs up, one capture, nothing muted. Without it, polarity and the real
-combined response are permanently unverifiable, and every statement about how the system sums
-is a prediction (`system-predict.py`'s energy envelope), not an observation. Two blockers to
-note before anyone builds it: the run box **requires** the sub-disconnected tick before it will
-start (§3), which is exactly backwards for a system-sum measurement; and paths 0–3 are four
-separate outputs that all play at once, so their combined level has never been measured either.
+**The gap, named — and half closed (2026-10-29).** Everything above resolved with one thing
+this rig did not have: a **summing run** — all outputs up, one capture, nothing muted. The
+measure cycle now produces it by itself: after the per-channel walk and before the restore it
+brings every visible output up, settles, and stores a capture named `sum all channels`
+(`web/index.html`, cycle steps 6–7 — the same steps **Start** and **Measure cycle** run). It
+lands in the run's `measurements\` folder as `channel N.json` carrying
+`"channel": "sum all channels"`, and in the page's `rta-measurements.json` ring. Gate six
+(`verify-summing`) now looks in `evidence\`, then the newest run folder, then the ring — and
+still reports **`NOT RUN`** even with a capture found, because finding data is not analysing
+it: nobody has yet compared the measured sum against `system-predict.py`'s energy envelope, so
+polarity and the real combined response stay unverified until someone reads the first one.
+The second blocker named below — paths 0–3's combined level, never measured — is answered by
+that same capture. Two properties to keep in mind when reading it: the run box **requires**
+the sub-disconnected tick before it will start (§3), so this sum covers the DSP's outputs with
+the sub amp off — a sum *including* the sub needs the sub live and its own capture; and in a
+sweep-stimulus run the EQ is flattened, so that sum shows crossovers, levels and polarity
+while a pink-noise cycle gives the curve as playing. Both were true of the missing measurement
+too; now that the capture exists, they are properties of it rather than footnotes.
 
 ### 9.0.3 Crossover selection — measure raw, then place the points (Rawcat, 5-way series)
 

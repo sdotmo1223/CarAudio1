@@ -44,6 +44,15 @@ If `verify-all` is red, fix it before changing anything else — a red gate mean
 edit lands on top of a known break. Add `-All` to include the desktop app's self-test (it
 builds, so close `DreTunes.exe` first).
 
+> **`NOT RUN` is not a pass, and it is not a failure.** The sixth gate, `verify-summing`,
+> looks for a summing capture in `evidence\`, then the newest folder under `measurements\`,
+> then `rta-measurements.json`. Since 2026-10-29 the measure cycle produces one at the end of
+> every run (`sum all channels`, every output up at once), so a car session no longer needs a
+> special trip (`TUNE-PLAYBOOK.md` §9.0.2). Even with a capture found it stays `NOT RUN` until
+> an analysis gate exists — finding the data is not analysing it. The page says *"4 gates
+> green, 1 not run"* rather than *"all green"* for exactly one reason: an unmeasured
+> measurement must never look like a passing one.
+
 > **Expect `git status` to show `DSB\STATUS.md` and `DSB\VERIFY.md` as modified after these
 > two commands.** They are generated reports carrying a timestamp and a runtime, so they
 > change on every run — that is the diff telling you the state moved, not a real edit. Commit
@@ -104,6 +113,7 @@ than silently missing.
 | `powershell -File lint-refs.ps1` | every reference in these documents resolves? (exit 0 = clean) |
 | `powershell -File verify-all.ps1` | one verdict across every gate in the project (`-All` adds the app self-test) |
 | `powershell -File dsb-status.ps1` | regenerate `STATUS.md` |
+| `python tune\decode-revert.py <dspcfg.json>` | decode polarity/level/delay for all four memories from a saved live body — no hardware needed |
 | `python tune\dsb-catalog.py` | regenerate `CATALOG.md` — one card per tune |
 | `powershell -File doctor.ps1` | is the rig ready? (needs the car) |
 | `powershell -File apply-tune.ps1 -Plan tune\tune-plan.json -WhatIf` | snapshot and report, change nothing |

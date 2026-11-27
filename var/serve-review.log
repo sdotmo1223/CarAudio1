@@ -1,0 +1,9 @@
+ds18-bridge listening on port 8585
+  web root : C:\Users\sdotm\OneDrive\Documents\Default Project\ds18-bridge\web
+  scope    : LAN (reachable from the phone)
+
+  This PC : http://localhost:8585/
+  Phone   : http://192.168.1.87:8585/
+
+Plug in the DSP and press Connect in the page. Ctrl+C to stop.
+link watcher: waiting - device not enumerated (VID_1483&PID_1095) - check the amp is powered on and that the USB cable carries data (charge-only cables have no data lines)

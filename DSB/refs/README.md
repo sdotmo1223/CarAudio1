@@ -103,6 +103,21 @@ Rane Note 160, Linkwitz Lab, ESP Project 253 and the miniDSP Flex Eight manual, 
 quoted. Written sources beat video here: every claim could be checked against the *section* it
 came from, which is exactly what caught a misattribution (see §6.1's correction).
 
+### AI-tuning survey — what commercial "AI tuning" actually is
+
+| file | playbook section | status |
+|---|---|---|
+| `ai-tuning\auto-tuning-survey-2026-10-25.md` | not yet digested into §9.0.x — closing section maps it to this rig | complete survey, 15 products, all URLs read |
+
+Requested by the owner: *are there DSPs already doing AI tuning, and how does their
+software compare to ours?* Answer: **no vendor in the survey publishes evidence of machine
+learning.** Every documented "AI" tuner (Audison ACCORDO, Audiotec Fischer TuneEQ/ATM,
+MOSCONI BARNIE, JL Autoset, Alpine AutoEQ) is measurement → target fit → delay/level/EQ.
+Two things matter for this project: (1) the one capability this repo lacks that all the
+serious ones have is **multi-point spatial averaging** (OPEN-QUESTIONS Q11), and (2) four
+product names in the original ask — MOSCONI AS-series AI, PowerSetups, DRtüne, Sony XR
+car auto-tune — **do not exist as described**; do not research them again.
+
 ### CarAudio1 — the owner's own earlier project
 
 | where | what | status |

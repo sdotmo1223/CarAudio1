@@ -58,6 +58,13 @@ $files = Get-ChildItem -Path $src -Filter *.cs | Sort-Object Name
 if ($files.Count -eq 0) { throw "no sources in $src" }
 foreach ($f in $files) { $lines += "`"" + $f.FullName + "`"" }
 
+# Shared with the bridge, compiled in so the self-test can cover the .idsp parser and the two
+# comparators behind POST /api/tune. Pure System.* code - no JavaScriptSerializer, no HTTP -
+# which is why this is the one bridge file the app can take without new references.
+$shared = Join-Path $root '..\src\TuneModel.cs'
+if (-not (Test-Path -LiteralPath $shared)) { throw "missing shared source $shared" }
+$lines += "`"" + (Resolve-Path -LiteralPath $shared).Path + "`""
+
 # ASCII only: the compiler reads response files as ANSI/UTF-8 and every path here is ASCII.
 [System.IO.File]::WriteAllLines($rsp, $lines, [System.Text.Encoding]::ASCII)
 
@@ -74,4 +81,4 @@ finally {
 if ($code -ne 0) { throw "compile failed (exit $code)" }
 
 $size = [math]::Round((Get-Item $out).Length / 1KB, 1)
-"compiled -> $out  ($size KB, $($files.Count) sources)"
+"compiled -> $out  ($size KB, $($files.Count + 1) sources)"

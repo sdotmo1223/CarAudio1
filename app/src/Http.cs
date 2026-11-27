@@ -18,6 +18,10 @@ namespace DreTunes
     ///   127.0.0.1:8585  the bridge: the DSP, the tune library on disk, the phone page.
     ///   127.0.0.1:8586  rta.exe: the microphone and the live spectrum.
     ///
+    /// Those two addresses are the DEFAULT, not the rule: Configure() can point the same API at
+    /// a bridge running on another machine (a host at the amplifier), which is the only wireless
+    /// route this rig has - see the note on HostLabel.
+    ///
     /// Both are plain JSON over HTTP. The proxy is explicitly disabled: on a machine with a
     /// configured proxy, HttpWebRequest would otherwise try the proxy for 127.0.0.1 and add a
     /// second of latency (or fail) to every poll - and this app has to work with the network off.
@@ -29,6 +33,49 @@ namespace DreTunes
     {
         public string BridgeBase = "http://127.0.0.1:8585";
         public string RtaBase = "http://127.0.0.1:8586";
+
+        /// <summary>
+        /// Where the rig is, as the operator named it, and whether that is off this machine.
+        ///
+        /// The amplifier's control link is USB bulk (VID 0x1483 / PID 0x1095) and its Bluetooth
+        /// is an AUDIO input source, not a control channel - so the only way to reach this rig
+        /// without a cable is to leave a host at the amplifier and talk to its bridge over the
+        /// LAN. That is what Configure exists for: same HTTP API, different address.
+        ///
+        /// The label is printed verbatim and is never resolved back into anything else, so the
+        /// status line can only ever name the host it was actually given.
+        /// </summary>
+        public string HostLabel = "127.0.0.1";
+        public bool Remote;
+
+        /// <summary>
+        /// Where the RTA is, tracked separately from the bridge.
+        ///
+        /// The two daemons are on separate machines whenever the bridge sits at the amplifier and
+        /// the measurement mic stays on the laptop - which is the whole point of a host at the
+        /// amp. "The rig" is therefore not one address, and the window prints each daemon's own
+        /// label rather than claiming both are at the bridge's.
+        /// </summary>
+        public string RtaLabel = "127.0.0.1";
+        public bool RtaRemote;
+
+        public void Configure(string bridgeBase, string rtaBase, string bridgeLabel, string rtaLabel)
+        {
+            if (!string.IsNullOrEmpty(bridgeBase)) BridgeBase = bridgeBase;
+            if (!string.IsNullOrEmpty(rtaBase)) RtaBase = rtaBase;
+            if (!string.IsNullOrEmpty(bridgeLabel)) HostLabel = bridgeLabel;
+            if (!string.IsNullOrEmpty(rtaLabel)) RtaLabel = rtaLabel;
+            Remote = !IsLoopback(HostLabel);
+            RtaRemote = !IsLoopback(RtaLabel);
+        }
+
+        private static bool IsLoopback(string label)
+        {
+            if (label == null) return true;
+            if (label == "127.0.0.1" || label == "localhost" || label == "::1") return true;
+            return label.StartsWith("127.0.0.1:", StringComparison.Ordinal) ||
+                   label.StartsWith("localhost:", StringComparison.Ordinal);
+        }
 
         static Api()
         {

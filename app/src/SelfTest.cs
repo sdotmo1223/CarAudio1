@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using Ds18Bridge;
 
 namespace DreTunes
 {
@@ -55,6 +56,7 @@ namespace DreTunes
             SnapshotTests(root);
             EvidenceTests(root);
             TuneTests(root);
+            TuneApplyTests(root);
             MuteTests(root);
             UnitTests();
 
@@ -727,6 +729,182 @@ namespace DreTunes
             rig.Mem = 1;
             rig.OutputKnown = true;
             return rig;
+        }
+
+        // ------------------------------------------------------------------ POST /api/tune
+        //
+        // The .idsp parser and the two comparators behind the bridge's tune upload. They live in
+        // src\TuneModel.cs, which this build compiles in, so the normal run covers them with no
+        // device, no socket and no phone - the same reason Analysis is separable from the UI.
+
+        private static void TuneApplyTests(string root)
+        {
+            Console.WriteLine("\ntune upload (parser + comparators)");
+
+            string web = Path.Combine(root, "web");
+            string[] files = Directory.Exists(web) ? Directory.GetFiles(web, "*.idsp") : new string[0];
+            Check("there are .idsp files to parse", files.Length >= 8, "found " + files.Length);
+
+            int ok = 0;
+            for (int i = 0; i < files.Length; i++)
+            {
+                try
+                {
+                    IdspTune t = IdspTune.Parse(File.ReadAllBytes(files[i]), Path.GetFileName(files[i]));
+                    if (t.Memories.Count > 0 && t.Mem(0) != null && t.Mem(0).Out(0) != null) ok++;
+                }
+                catch { }
+            }
+            Check("every .idsp in web\\ parses with a memory and output 0", ok == files.Length,
+                  ok + " of " + files.Length + " parsed");
+
+            IdspTune car = LoadTune(web, "1-car-tune-2026-10-20.idsp");
+            IdspTune imp = LoadTune(web, "2-bor8f3-improved.idsp");
+            if (car == null || imp == null)
+            {
+                Check("the two measured tunes are present", false, "missing from web\\");
+                return;
+            }
+            Check("1-car-tune carries 57 active bands", car.ActiveBands(0) == 57,
+                  "got " + car.ActiveBands(0));
+            Check("2-bor8f3-improved carries 41 active bands", imp.ActiveBands(0) == 41,
+                  "got " + imp.ActiveBands(0));
+            Check("8 live paths are read from an output", imp.Mem(0).Out(7) != null, "output 7 missing");
+
+            // The parser's oldest trap: an <output> carries its crossover passBand/Fc BEFORE any
+            // eq/Fc, so a descendant search returns 2000 Hz for an EQ band centred at 100 Hz.
+            string trap = "<DP12_Param><memory index=\"0\"><output index=\"0\"><gain>-6.04</gain>" +
+                          "<passBand><Fc>2000</Fc><hiLowType>1</hiLowType></passBand>" +
+                          "<eq><Fc>100</Fc><Gain>3.54</Gain><Q>1.234</Q></eq></output></memory></DP12_Param>";
+            IdspTune t2 = IdspTune.Parse(Encoding.UTF8.GetBytes(trap), "trap.idsp");
+            TuneOut o2 = t2.Mem(0).Out(0);
+            Check("the band centre comes from <eq>, not the crossover <passBand>",
+                  o2.Bands.Count == 1 && Math.Abs(o2.Bands[0].Fc - 100) < 0.001,
+                  "got " + (o2.Bands.Count == 1 ? o2.Bands[0].Fc.ToString("0.#") : "no band"));
+            Near("band gain is rounded to the 0.1 dB step the device stores", o2.Bands[0].Gain, 3.5, 0.001);
+            Near("Q is rounded to 0.01", o2.Bands[0].Q, 1.23, 0.001);
+            Near("output gain is rounded to 0.1 dB", o2.Gain, -6.0, 0.001);
+            Check("a memory index the file does not have falls back instead of throwing",
+                  t2.Mem(3) != null, "Mem(3) returned null");
+
+            string flat = "<DP12_Param><memory index=\"0\"><output index=\"0\"><gain>-6</gain>" +
+                          "<eq><Fc>100</Fc><Gain>0</Gain><Q>1</Q></eq></output></memory></DP12_Param>";
+            Check("a zero-gain block measures flat (which is what the endpoint refuses)",
+                  IdspTune.Parse(Encoding.UTF8.GetBytes(flat), "flat.idsp").ActiveBands(0) == 0, "");
+            Check("a file with the wrong root is rejected",
+                  Throws(delegate { IdspTune.Parse(Encoding.UTF8.GetBytes("<nope/>"), "x.idsp"); }), "");
+            Check("an empty upload is rejected",
+                  Throws(delegate { IdspTune.Parse(new byte[0], "x.idsp"); }), "");
+
+            // ---- the comparators: what "verified" is allowed to mean
+            TuneMem mem = imp.Mem(0);
+            int matched, bandDiffs;
+            double worst;
+            List<string> detail;
+
+            TuneBand[][] same = DeviceLike(mem);
+            TuneApplyCompare.Diff(same, mem, out matched, out bandDiffs, out worst, out detail);
+            Check("a readback equal to the file is clean on all 8 paths",
+                  matched == 8 && bandDiffs == 0, matched + "/8 paths, " + bandDiffs + " band diffs");
+
+            TuneBand[][] slight = DeviceLike(mem);
+            Nudge(slight, 0.1);
+            TuneApplyCompare.Diff(slight, mem, out matched, out bandDiffs, out worst, out detail);
+            Check("0.1 dB stays inside the 0.15 dB tolerance", matched == 8 && bandDiffs == 0,
+                  matched + "/8 paths, " + bandDiffs + " band diffs");
+
+            TuneBand[][] off = DeviceLike(mem);
+            Nudge(off, 0.5);
+            TuneApplyCompare.Diff(off, mem, out matched, out bandDiffs, out worst, out detail);
+            Check("0.5 dB on one path is caught, the other 7 still match",
+                  matched == 7 && bandDiffs == 2, matched + "/8 paths, " + bandDiffs + " band diffs");
+            Near("the worst-error line reports the 0.5 dB that was injected", worst, 0.5, 0.01);
+            Check("the disagreeing path is named in the detail",
+                  detail.Count == 1 && detail[0].StartsWith("CH "),
+                  detail.Count > 0 ? detail[0] : "no detail");
+
+            TuneBand[][] dropped = DeviceLike(mem);
+            Drop(dropped);
+            TuneApplyCompare.Diff(dropped, mem, out matched, out bandDiffs, out worst, out detail);
+            Check("a dropped band is a difference, not a pass", bandDiffs > 0 && matched == 7,
+                  matched + "/8 paths, " + bandDiffs + " band diffs");
+
+            double[] g = new double[16];
+            double[] dl = new double[16];
+            bool[] mu = new bool[16];
+            bool[] rv = new bool[16];
+            for (int i = 0; i < 16; i++)
+            {
+                g[i] = -3.0 + i;
+                dl[i] = 0.5 * i;
+                mu[i] = (i == 2);
+                rv[i] = (i == 5);
+            }
+
+            bool read;
+            int diffs;
+            TuneApplyCompare.Mirror(g, dl, mu, rv, g, dl, mu, rv, 8, out read, out diffs);
+            Check("a mirror that echoes the block is clean", read && diffs == 0, diffs + " diff(s)");
+
+            double[] drift = (double[])g.Clone();
+            drift[4] += 0.1;
+            TuneApplyCompare.Mirror(g, dl, mu, rv, drift, dl, mu, rv, 8, out read, out diffs);
+            Check("0.1 dB of mirror drift is one differing path", read && diffs == 1, diffs + " diff(s)");
+
+            TuneApplyCompare.Mirror(g, dl, mu, rv, null, null, null, null, 8, out read, out diffs);
+            Check("a missing mirror reads as unreadable, never as clean", !read && diffs == 0, "");
+        }
+
+        private static IdspTune LoadTune(string web, string name)
+        {
+            string path = Path.Combine(web, name);
+            if (!File.Exists(path)) return null;
+            try { return IdspTune.Parse(File.ReadAllBytes(path), name); }
+            catch { return null; }
+        }
+
+        /// <summary>A device readback built from the file itself: 31 slots, the file's bands in place.</summary>
+        private static TuneBand[][] DeviceLike(TuneMem mem)
+        {
+            TuneBand[][] dev = new TuneBand[TuneSpec.LivePaths][];
+            for (int p = 0; p < TuneSpec.LivePaths; p++)
+            {
+                TuneBand[] slots = new TuneBand[TuneSpec.BandSlots];
+                for (int i = 0; i < TuneSpec.BandSlots; i++)
+                {
+                    TuneBand b = new TuneBand();
+                    b.Fc = 20; b.Gain = 0; b.Q = 1;
+                    slots[i] = b;
+                }
+                TuneOut o = mem.Out(p);
+                if (o != null)
+                {
+                    for (int i = 0; i < o.Bands.Count && i < TuneSpec.BandSlots; i++)
+                    {
+                        slots[i].Fc = o.Bands[i].Fc;
+                        slots[i].Gain = o.Bands[i].Gain;
+                        slots[i].Q = o.Bands[i].Q;
+                    }
+                }
+                dev[p] = slots;
+            }
+            return dev;
+        }
+
+        private static void Nudge(TuneBand[][] dev, double delta)
+        {
+            for (int i = 0; i < dev[2].Length; i++)
+            {
+                if (dev[2][i].IsActive) { dev[2][i].Gain += delta; return; }
+            }
+        }
+
+        private static void Drop(TuneBand[][] dev)
+        {
+            for (int i = 0; i < dev[4].Length; i++)
+            {
+                if (dev[4][i].IsActive) { dev[4][i].Gain = 0; return; }
+            }
         }
 
         private static void MuteTests(string root)

@@ -154,6 +154,7 @@
   .chmem { font-size: 12px; font-weight: 400; color: var(--dim); float: right; }
   .curvelegend {
     display: flex; align-items: center; gap: 8px; padding: 2px 6px 4px;
+    flex-wrap: wrap; /* a long legend wraps instead of forcing page-level sideways scroll */
     font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums;
   }
   .curvelegend span:first-child { font-weight: 600; color: var(--fg); }
@@ -228,8 +229,13 @@
     position: fixed; bottom: 0; left: 0; right: 0; z-index: 10;
     background: var(--panel); border-top: 1px solid var(--line);
     display: flex; height: 58px;
+    /* 7 tabs must stay reachable at 320-410 px widths: flex items refuse to shrink below
+       their content width, so without min-width:0 + tight padding the last tab (Targets)
+       sits off-screen and the fixed bar cannot scroll it back in. */
+    overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch;
   }
-  nav button { flex: 1; background: none; color: var(--dim); border-radius: 0; font-weight: 500; font-size: 12px; }
+  nav button { flex: 1; min-width: 0; padding: 9px 4px;
+               background: none; color: var(--dim); border-radius: 0; font-weight: 500; font-size: 12px; }
   nav button.on { color: var(--accent); }
   .memlbl { font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); flex: none; }
   .tuneNameInput {
@@ -579,7 +585,7 @@
           <div class="heroSub" id="homeSub">no device</div>
           <div class="heroLabel" id="homeLabel">Master</div>
         </div>
-        <div class="heroVol" id="homeMaster">-0.0<span class="heroUnit">dB</span></div>
+        <div class="heroVol" id="homeMaster">-<span class="heroUnit"></span></div>
       </div>
       <div class="curvebox">
         <canvas id="homeCurve" height="150"></canvas>
@@ -742,6 +748,22 @@
       <div class="hint" id="tuneInfo">No tune loaded.</div>
     </div>
 
+    <div class="card" id="uploadCard">
+      <h2>Send a tune to the amplifier</h2>
+      <p class="hint">Uploads the <code>.idsp</code> to the bridge and lets it apply the tune the
+        way the desktop app does: it snapshots what is playing, writes all eight outputs, reads
+        them back and answers with a verdict. Unlike &ldquo;Choose .idsp file&rdquo; above - which
+        parses here and writes from this page - the check runs on the machine the amplifier is
+        plugged into, so the verdict is the device's. The file also lands in the tune list.</p>
+      <div class="chips" style="margin-bottom:10px;">
+        <div class="chip on" id="uploadPick">Upload &amp; verify .idsp</div>
+        <div class="chip" id="uploadClear">Clear</div>
+      </div>
+      <input type="file" id="uploadFile" accept=".idsp,application/xml,text/xml" style="display:none">
+      <div class="hint" id="uploadOut">No upload yet.</div>
+      <div id="uploadSteps"></div>
+    </div>
+
     <div class="card" id="tunePreview" style="display:none">
       <h2 id="tuneName">Tune</h2>
       <div class="row"><span class="k">Saved as</span><span class="v" id="tuneRun">-</span></div>
@@ -860,7 +882,8 @@
         <button class="ghost" id="rtaMeasCycle" style="width:100%;margin-top:6px;"
                 title="run the measurement cycle over every channel in the speaker setup">Measure cycle</button>
         <p class="hint">Pick a channel and a stimulus, then <b>Capture</b>.
-          <b>Measure cycle</b> walks the whole speaker setup.</p>
+          <b>Measure cycle</b> walks the whole speaker setup and finishes with the summing
+          capture — every output up at once.</p>
       </div>
     </div>
 
@@ -1063,11 +1086,8 @@
     // through /api/status, so the biggest text on the screen is also the least guessy.
     var hs = document.getElementById("homeSub");
     if (hs) { hs.textContent = homeSubText(); }
-    var hm = document.getElementById("homeMaster");
-    if (hm && typeof d.mainDb === "number") {
-      hm.innerHTML = (d.mainDb > 0 ? "+" : "") + d.mainDb.toFixed(1) +
-                     '<span class="heroUnit">dB</span>';
-    }
+    // homeMaster is painted inside tuneNowFill() from the same payload, so the hero and
+    // the header strip cannot disagree.
     document.getElementById("stGroups").textContent = d.groupDb.map(function (v) { return v.toFixed(1); }).join(" / ");
     document.getElementById("stBt").textContent = d.btOrUsb ? "active" : "-";
     if (typeof d.mainDb === "number") { S.mainDb = d.mainDb; setMasterDisplay(d.mainDb); }
@@ -1123,6 +1143,17 @@
       ? d.groupDb.map(function (v) { return v.toFixed(1); }).join(" / ")
       : "-");
     setTxt("tsMem", (typeof d.mem === "number") ? ((d.mem + 1) + " of 4") : "-");
+    // Front-page hero master: painted from the SAME payload as the strip above it (the boot
+    // /api/info and the live /api/status both land here), so the two can never disagree.
+    var hm = document.getElementById("homeMaster");
+    if (hm) {
+      if (typeof d.mainDb === "number") {
+        hm.innerHTML = (d.mainDb > 0 ? "+" : "") + d.mainDb.toFixed(1) +
+                       '<span class="heroUnit">dB</span>';
+      } else {
+        hm.innerHTML = '-<span class="heroUnit"></span>';   // no read yet, no pretending
+      }
+    }
     hdrEq();
   }
 
@@ -1379,6 +1410,77 @@
     });
   }
   document.getElementById("btnTuneLoad").addEventListener("click", tuneBarLoad);
+
+  // ---- send a tune to the bridge, and let IT verify it (POST /api/tune) -------------------
+  // "Choose .idsp file" above parses in this browser and writes path by path. This one hands
+  // the file to the machine the amplifier is plugged into, which snapshots what is playing,
+  // writes, reads all eight paths back and answers with a verdict - the only place that answer
+  // can come from. The bridge stores the file in the tune list either way, so a refusal still
+  // leaves something to look at.
+  function uploadShow(text, colour) {
+    var out = document.getElementById("uploadOut");
+    if (!out) { return; }
+    out.textContent = text;
+    out.style.color = colour || "";
+  }
+
+  function uploadSteps(list) {
+    var box = document.getElementById("uploadSteps");
+    if (!box) { return; }
+    box.innerHTML = "";
+    if (!list || !list.length) { return; }
+    for (var i = 0; i < list.length; i++) {
+      var row = document.createElement("div");
+      row.className = "hint";
+      row.style.margin = "0 0 4px";
+      row.textContent = (list[i].n ? list[i].n + ". " : "") +
+                        (list[i].step || "") + " \u2014 " + (list[i].message || "");
+      box.appendChild(row);
+    }
+  }
+
+  function uploadTune(file) {
+    var chip = document.getElementById("uploadPick");
+    if (chip) { chip.style.pointerEvents = "none"; chip.style.opacity = "0.5"; }
+    uploadShow("sending " + file.name + " (" + Math.round(file.size / 1024) + " KB) - the bridge " +
+               "writes all eight outputs and reads them back, so give it a minute", "var(--dim)");
+    uploadSteps(null);
+    fetch("/api/tune?name=" + encodeURIComponent(file.name), { method: "POST", body: file })
+      .then(function (r) {
+        if (!r.ok) { throw new Error("HTTP " + r.status); }
+        return r.json();
+      })
+      .then(function (d) {
+        var level = (d && typeof d.level === "number") ? d.level : -1;
+        var colour = level === 1 ? "var(--ok)" : (level === 0 ? "var(--dim)" : "var(--bad)");
+        var head = (d && d.verdict) ? d.verdict : ((d && d.error) ? d.error : "no answer");
+        uploadShow(head + ((d && d.detail) ? " - " + d.detail : ""), colour);
+        uploadSteps(d && d.steps);
+        toast(head);
+        log("tune upload: " + head + ((d && d.snapshot) ? " (revert point " + d.snapshot + ")" : ""));
+        if (d && d.ok) { tuneBarFill(); }
+      })
+      .catch(function (e) {
+        uploadShow("upload failed: " + e, "var(--bad)");
+        log("tune upload failed: " + e);
+      })
+      .then(function () {
+        if (chip) { chip.style.pointerEvents = ""; chip.style.opacity = ""; }
+      });
+  }
+
+  document.getElementById("uploadPick").addEventListener("click", function () {
+    document.getElementById("uploadFile").click();
+  });
+  document.getElementById("uploadFile").addEventListener("change", function () {
+    var f = this.files && this.files[0];
+    this.value = "";                     // re-picking the same file must fire again
+    if (f) { uploadTune(f); }
+  });
+  document.getElementById("uploadClear").addEventListener("click", function () {
+    uploadShow("No upload yet.");
+    uploadSteps(null);
+  });
 
   // Switching the DSP's active cell stays available as machinery (applyMemory below) but is
   // no longer exposed in the header: one tune per file, one playing slot, Load only.
@@ -3414,7 +3516,7 @@
   // implementation of the loop: it is this same cycle with every frame built by the bridge and
   // not transmitted, so the box cannot drift from what Start really does.
   var RUN = { busy: false, timer: null, wait: null, steps: [], at: 0, pace: 240, mode: "",
-              dry: true, jobs: [], snap: null, dirty: false, stim: false, ok: 0, bad: 0,
+              dry: true, jobs: [], snap: null, dirty: false, stim: false, ok: 0, bad: 0, sum: null,
               ready: false, subOff: false, sig: "", holdUntil: 0, locked: false, rows: {},
               holdStart: false };   // the daemon's freeze when the run began (sweep captures)
   // RUN.rows: ch -> { s: "queued" | "run" | "done" | "fail", pct: 0..100 }. That is what the
@@ -3873,6 +3975,16 @@
     return v;
   }
 
+  // Every visible output up — the inverse of a solo. This is the mute vector the summing
+  // capture is taken under (TUNE-PLAYBOOK §9.0.2): a solo walk can show what each driver does
+  // alone and nothing about what they do together, so the cycle ends with them all playing.
+  // Outputs past the device's count keep their current state, same rule as the solo.
+  function runAllLiveMutes() {
+    var v = [], i, n = chVisible();
+    for (i = 0; i < 16; i++) { v.push(i < n ? false : !!CH.mute[i]); }
+    return v;
+  }
+
   // 1. Arm: keep the block that has to come back, and say what the run does and does not touch.
   function runStepArm() {
     RUN.snap = { mute: CH.mute.slice(0, 16), gain: CH.gain.slice(0, 16),
@@ -3885,8 +3997,9 @@
       return null;
     }
     runLog("info", "the only writes in a run are cmd 11 mutes — one output up, the rest down — "
-      + "and the block as it is now is written back at the end. Levels, delays and polarity are "
-      + "carried through every frame, so nothing else in the tune moves.");
+      + "with every output up once at the end for the summing capture, and the block as it is "
+      + "now written back at the very end. Levels, delays and polarity are carried through "
+      + "every frame, so nothing else in the tune moves.");
     return null;
   }
 
@@ -3969,7 +4082,7 @@
   //    change, so this wait is part of the measurement rather than politeness.
   function runStepSettle(job) {
     runLog("info", (RUN.dry ? "would settle " : "settling ") + (RUN_SETTLE_MS / 1000).toFixed(1)
-      + " s - the driver has to reach steady state after the mute change before "
+      + " s - the system has to reach steady state after the mute change before "
       + (STIM_SHAPE === "sweep" ? "the window opens" : "the average means anything"));
     var bar = function (p) { runRow(job.ch, "run", 12 + Math.round(p * 0.6)); };
     return runWait(RUN.dry ? 600 : RUN_SETTLE_MS, bar);
@@ -4080,7 +4193,113 @@
     return null;
   }
 
-  // 6. Put the block back. This step never aborts: by now the verdict is what matters, and a
+  // 6. The summing write: every visible output up at once. The per-channel walk measures each
+  //    driver in isolation, which can show what a driver does but never what the drivers DO
+  //    together — a polarity or timing error at a crossover lives only in the sum (playbook
+  //    §9.0.2, Q3). So the cycle does not end at the last channel; it ends on the system.
+  function runStepSumAll() {
+    var total = RUN.jobs.length + 1;
+    runLog("step", "sum — every output up at once, the one capture that shows what the channels "
+      + "do together (playbook §9.0.2)"
+      + (SWEEP.on ? ". Sweep mode has flattened the EQ for this run, so the sum below is "
+        + "crossovers, levels and polarity without the tune's EQ — the curve as playing comes "
+        + "from a pink-noise cycle" : ""));
+    runProgress(RUN.jobs.length, total, "sum all channels · every output up");
+    return runWrite("bring every output up at once (the summing capture)", runAllLiveMutes());
+  }
+
+  // 7. The summing capture. Counted on its own (RUN.sum), never as a ninth channel: it is one
+  //    picture of the whole system, not a driver, so a bad one is shouted in the summary without
+  //    turning a good walk into "7 of 6 captured". The name is the contract — "sum all channels"
+  //    is what verify-summing greps for in the run folder and in rta-measurements.json.
+  function runStepSumCapture() {
+    var label = "sum all channels";
+    var total = RUN.jobs.length + 1;
+    var job = { ch: 0, label: label };     // ch 0 has no roster row; the row code ignores it
+    var done = function (ok, why) {
+      RUN.sum = { ok: !!ok, why: why || "" };
+      runRow(0, null);
+      runProgress(total, total, "");
+    };
+    if (RUN.dry) {
+      runLog("ok", label + " — would settle with every output up, then store "
+        + (STIM_SHAPE === "sweep" ? "the frozen whole-system envelope" : "the whole-system average")
+        + " as " + label + " under Live RTA");
+      done(true);
+      return null;
+    }
+    if (STIM_SHAPE === "sweep") {
+      var bar = function (p) {
+        runProgress(RUN.jobs.length, total, label + " · " + Math.round(p * 100) + "%");
+      };
+      runLog("info", "opening the window on the whole system — "
+        + Math.round(SWEEP_WINDOW_MS / 1000) + " s ramp, every visible output playing");
+      return rtaSweepWindow(function () { return runWait(SWEEP_WINDOW_MS, bar); }).then(function (r) {
+        if (r && r.abort) { return r; }            // Stop was pressed; the run is already over
+        if (r && r.error) {
+          done(false, r.error);
+          runLog("fail", label + " — " + r.error + ". The channel captures are still good, "
+            + "but nothing shows what they do together: run the cycle again before trusting "
+            + "any crossover or polarity verdict.");
+          return null;
+        }
+        if (!r || !r.db) {
+          done(false, "rta.exe stopped answering mid-capture");
+          runLog("fail", label + " — rta.exe stopped answering mid-capture, so the envelope "
+            + "would have been a curve that no longer exists. Nothing was stored.");
+          return null;
+        }
+        var sig = r.sig || { ok: false, reason: "no signature was taken" };
+        if (!sig.ok) {
+          done(false, "no sweep in the window — " + sig.reason);
+          runLog("fail", label + " — the window did not contain a sweep (" + sig.reason
+            + "). Every output was up, so this is the stimulus or the mic rather than one "
+            + "driver. Nothing was stored.");
+          return null;
+        }
+        var mx = rtaMeasMax(r.db);
+        if (mx === null || mx <= RUN_TONE_FLOOR_DB) {
+          done(false, "envelope peak " + (mx === null ? "nothing" : mx.toFixed(1) + " dBFS"));
+          runLog("fail", label + " — the envelope peaked at "
+            + (mx === null ? "nothing" : mx.toFixed(1) + " dBFS") + ", which is not a cabin "
+            + "of drivers playing together. Nothing was stored.");
+          return null;
+        }
+        rtaMeasPush(r.db, job, "sweep", sig);
+        done(true);
+        runLog("ok", label + " — sweep arrived " + sig.from + "–" + sig.to + " Hz across "
+          + sig.bands + " bands, envelope peak " + mx.toFixed(1) + " dBFS; stored as " + label
+          + ". Every output was up for this one — it is the capture the summing gate reads.");
+        return null;
+      });
+    }
+    // Pink noise: the same settled average a channel capture takes, over the whole system.
+    var lvl = rtaLevel();
+    if (lvl === null) {
+      done(false, "no reading from the RTA at all");
+      runLog("fail", label + " — no reading from the RTA: rta.exe stopped answering "
+        + "mid-capture. Nothing was stored; the channel captures are still good.");
+      return null;
+    }
+    if (lvl <= RUN_TONE_FLOOR_DB) {
+      done(false, "the mic heard nothing (" + lvl.toFixed(1) + " dBFS) with every output up");
+      runLog("fail", label + " — the mic heard nothing (" + lvl.toFixed(1) + " dBFS) even "
+        + "with every visible output up. Nothing was stored; the channel captures are still good.");
+      return null;
+    }
+    if (!rtaMeasStore(job)) {
+      done(false, "the capture came back empty");
+      runLog("fail", label + " — the capture came back empty and nothing was stored.");
+      return null;
+    }
+    done(true);
+    runLog("ok", label + " — " + lvl.toFixed(1) + " dBFS with every output up, averaged and "
+      + "stored as " + label + ". Every output was up for this one — it is the capture the "
+      + "summing gate reads.");
+    return null;
+  }
+
+  // 8. Put the block back. This step never aborts: by now the verdict is what matters, and a
   //    failed restore is shouted about rather than swallowed.
   function runStepRestore() {
     if (RUN.dry) {
@@ -4163,6 +4382,7 @@
     RUN.holdStart = RTA.hold;   // whether the freeze was already on before this run touched it
     RUN.ok = 0;
     RUN.bad = 0;
+    RUN.sum = null;              // { ok, why } once the summing capture has been attempted
     runSet("running", RUN.dry ? "rehearsal" : "running");
     runLock(true, jobs);               // gray the plan out and queue every channel
     runProgress(0, jobs.length, "");   // the last run's "4 of 4 done" must not be on screen
@@ -4186,6 +4406,11 @@
         steps.push(function () { return runStepCapture(job, idx); });
       })(jobs[i], i);
     }
+    // The summing capture belongs to every cycle, not to an optional extra: a walk that ends
+    // at the last channel has measured every driver and nothing about the system.
+    steps.push(runStepSumAll);
+    steps.push(function () { return runStepSettle({ ch: 0, label: "sum all channels" }); });
+    steps.push(runStepSumCapture);
     steps.push(runStepRestore);
     runEngine(steps);
   }
@@ -4196,6 +4421,7 @@
   // saves what it captured - a partial set with a stated count beats a silent loss.
   function runSaveToDisk() {
     var n = (RUN.jobs && RUN.jobs.length) ? RUN.jobs.length : 0;
+    if (RUN.sum && RUN.sum.ok) { n += 1; }   // the summing capture rode along at the end
     if (!n) { return; }
     var d = new Date();
     function two(v) { return (v < 10 ? "0" : "") + v; }
@@ -4217,17 +4443,30 @@
     if (RUN.stim) { stimStop(); RUN.stim = false; runLog("info", "stimulus stopped"); }
     runLock(false);                    // editable again; the ticks stay on the rows
     runHold(12000);
-    runProgress(RUN.ok + RUN.bad, RUN.jobs.length, "");
+    var sumN = RUN.sum ? 1 : 0;
+    runProgress(RUN.ok + RUN.bad + sumN, RUN.jobs.length + sumN, "");
     if (RUN.dry) {
       runSet(RUN.bad ? "issues" : "done", RUN.bad ? "rehearsal · issues" : "rehearsal done");
       runLog(RUN.bad ? "warn" : "done", "REHEARSAL complete — " + RUN.ok + " of "
-        + RUN.jobs.length + " measurement(s) would have been stored; nothing was written and "
-        + "nothing was captured.");
+        + RUN.jobs.length + " measurement(s) would have been stored"
+        + (RUN.sum && RUN.sum.ok
+            ? ", plus the summing capture at the end (every output up at once)"
+            : "; the summing capture would NOT have been taken")
+        + "; nothing was written and nothing was captured.");
     } else {
       runSet(RUN.bad ? "issues" : "done", RUN.bad ? "done · issues" : "run done");
       runLog(RUN.bad ? "warn" : "done", "RUN complete — " + RUN.ok + " captured, " + RUN.bad
         + " failed. The captures are in the measurements list under Live RTA; Send to PC keeps "
         + "them on this computer.");
+      if (RUN.sum && RUN.sum.ok) {
+        runLog("ok", "summing capture stored — \"sum all channels\", every output up at once: "
+          + "the one picture of what the drivers do together (playbook §9.0.2). It is the last "
+          + "capture in the run folder, which is where verify-summing looks.");
+      } else if (RUN.sum) {
+        runLog("fail", "THE SUMMING CAPTURE FAILED — " + RUN.sum.why + ". Every channel was "
+          + "measured, but nothing shows what they do together: run the cycle again before "
+          + "trusting any crossover or polarity verdict.");
+      }
       runSaveToDisk();
       if (RUN.sweepOwned) {
         RUN.sweepOwned = false;
@@ -4305,7 +4544,8 @@
   }
 
   // Start is where the orchestrator lands. The checks behind it are real, and so is everything
-  // the cycle does after it: solo, tone, settle, capture, restore.
+  // the cycle does after it: solo, settle and capture each channel, bring everything up for the
+  // summing capture, then restore.
   function runStart() {
     if (RUN.busy) { return; }
     var list = runRefresh(true);

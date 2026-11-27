@@ -27,10 +27,26 @@ namespace Rta
     //       GET  /device?n=N|default   switch capture device at runtime
     //       GET/POST /hold?on=1|0      freeze the peak trace (no decay) - the sweep prerequisite;
     //              /hold?reset=1      clear the held peaks; /hold alone reports the state
-    //       POST /cal?name=<f>.txt     upload miniDSP/REW mic cal file (raw body);
+    //       POST /cal?name=<f>.txt[&input=K]
+    //                                  upload miniDSP/REW mic cal file (raw body);
     //                                  verified (SERNO, >=50 pts, ascending) then
-    //                                  applied to all 241 bands + saved next to rta.exe
-    //       GET  /cal                  cal status (loaded/serial/points/range)
+    //                                  applied to all 241 bands + saved next to rta.exe.
+    //                                  input=K (1..8) stores it for that port only.
+    //       GET  /cal[?input=K]        cal status (loaded/serial/points/range)
+    //
+    //   MULTI-INPUT CAPTURE (the REW-Pro-class ability, free here):
+    //       rta.exe --inputs 4         open the device with 4 channels and capture all at once
+    //       GET  /inputs               every port: level, peak, weight, offset, cal
+    //       GET  /inputs?n=N           capture N ports simultaneously (device reopens)
+    //
+    //   Per-port weight and SPL alignment live in rta-inputs.txt next to rta.exe, the same way
+    //   the cal files do: written only when a value changes, restored on start, and only ports
+    //   that differ from the default (weight 1, align 0) are written down.
+    //       GET  /inputs?weight=i:w    weight of port i in the rms average (0 drops it)
+    //       GET  /inputs?align=i:dB    SPL offset for port i
+    //       GET  /inputs?autoalign=1   offset every port to match port 1
+    //                                  /rta.json keeps `bands` as the weighted rms average
+    //                                  and adds `inputs[]` with each port's own 241 bands.
     //
     // Windows/Ghidra read-only boundary does not apply: this is plain winmm, no RE.
     static class RtaMeter
@@ -158,18 +174,60 @@ namespace Rta
         static volatile uint _devId = 0xFFFFFFFF;
         static volatile bool _restartReq;
 
-        // Mic calibration (miniDSP/REW .txt). Correction is ADDED to each band - REW's
-        // convention, so miniDSP UMIK files drop straight in. Arrays are swapped
-        // atomically under _lock; the capture thread snapshots the references per
-        // analysis, so an upload never touches the audio path.
-        static double[] _calF = new double[0];
-        static double[] _calDb = new double[0];
-        static string _calName = "";
-        static string _calSerial = "";
+        // Mic calibration (miniDSP/REW .txt), one slot PER INPUT PORT. Correction is ADDED to
+        // each band - REW's convention, so miniDSP UMIK files drop straight in. Arrays are
+        // swapped atomically under _lock; the capture thread snapshots the references per
+        // analysis, so an upload never touches the audio path. Slot 0 is the historical
+        // single-input slot, so an existing rta-cal.txt keeps working untouched.
+        static readonly double[][] _calF = new double[MaxInputs][];
+        static readonly double[][] _calDb = new double[MaxInputs][];
+        static readonly string[] _calName = new string[MaxInputs];
+        static readonly string[] _calSerial = new string[MaxInputs];
+
+        // ---------------- multi-input capture ----------------
+        // The REW-Pro-class ability: N input ports captured at the same time, each with its own
+        // calibration file, its own level and its own trace, plus a weighted rms average across
+        // them. REW gates this behind its paid Pro licence; here it is the same idea on winmm -
+        // the device is opened with N channels and every channel is analysed separately.
+        //
+        // Input N IS device channel N: there is no remapping, because a mapping that disagrees
+        // with the device's own channel order is exactly how a run ends up labelled with the
+        // wrong driver. A mono mic is input 1; a mic array (UMIK-X) or a multi-channel interface
+        // exposes one input per channel it advertises.
+        //
+        // With input count 1 the old behaviour is kept EXACTLY: a stereo device is downmixed to
+        // mono, so every capture taken before this existed still reproduces.
+        const int MaxInputs = 8;
+        static int _inCount = 1;                     // inputs ASKED for (CLI/HTTP)
+        static int _inLive;                          // inputs actually captured (<= opened ch)
+        static readonly double[][] _inBandDb = new double[MaxInputs][];
+        static readonly double[][] _inPeakDb = new double[MaxInputs][];
+        static readonly double[] _inLevelDb = new double[MaxInputs];
+        static readonly double[] _inPeakLvl = new double[MaxInputs];
+        static readonly double[] _inWeight = new double[MaxInputs];
+        static readonly double[] _inOffsetDb = new double[MaxInputs];
 
         static RtaMeter()
         {
             for (int i = 0; i < NumBands; i++) { _bandDb[i] = -120.0; _bandPeakDb[i] = -120.0; }
+            for (int p = 0; p < MaxInputs; p++)
+            {
+                _calF[p] = new double[0];
+                _calDb[p] = new double[0];
+                _calName[p] = "";
+                _calSerial[p] = "";
+                _inBandDb[p] = new double[NumBands];
+                _inPeakDb[p] = new double[NumBands];
+                for (int k = 0; k < NumBands; k++)
+                {
+                    _inBandDb[p][k] = -120.0;
+                    _inPeakDb[p][k] = -120.0;
+                }
+                _inLevelDb[p] = -120.0;
+                _inPeakLvl[p] = -120.0;
+                _inWeight[p] = 1.0;
+                _inOffsetDb[p] = 0.0;
+            }
         }
 
         static double BandCenter(int k) { return BandF0 * Math.Pow(2.0, k / 24.0); }
@@ -180,15 +238,21 @@ namespace Rta
         // tab-separated "freqHz<TAB>dB" pairs. The dB values are what REW adds to a
         // measurement, so we add them too - same convention, files stay portable.
 
-        static string CalFilePath()
+        // Input 1 keeps the historical file name, so a cal file uploaded before multi-input
+        // existed is still the one applied to input 1. Inputs 2..N get their own file beside it.
+        static string CalFilePath(int input)
         {
-            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rta-cal.txt");
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            return Path.Combine(dir, input <= 1 ? "rta-cal.txt" : ("rta-cal-" + input + ".txt"));
         }
 
         // Parses + verifies an uploaded cal file, applies it, optionally persists it
         // next to rta.exe. Returns the verification JSON (never throws to caller).
-        static string LoadCalText(string text, string name, bool persist)
+        static string LoadCalText(string text, string name, bool persist, int input)
         {
+            if (input < 1) { input = 1; }
+            if (input > MaxInputs) { input = MaxInputs; }
+            int slot = input - 1;
             try
             {
                 string serial = "";
@@ -270,12 +334,16 @@ namespace Rta
 
                 double[] cf = fs.ToArray();
                 double[] cd = dbs.ToArray();
-                lock (_lock) { _calF = cf; _calDb = cd; _calName = name; _calSerial = serial; }
+                lock (_lock)
+                {
+                    _calF[slot] = cf; _calDb[slot] = cd;
+                    _calName[slot] = name; _calSerial[slot] = serial;
+                }
 
                 if (persist)
                 {
                     // HTTP thread, not the capture thread - the no-IO rule holds.
-                    File.WriteAllText(CalFilePath(), text, new UTF8Encoding(false));
+                    File.WriteAllText(CalFilePath(input), text, new UTF8Encoding(false));
                 }
 
                 System.Globalization.NumberFormatInfo inv =
@@ -286,6 +354,7 @@ namespace Rta
                 sb.Append(",\"sensDb\":");
                 if (double.IsNaN(sens)) { sb.Append("null"); }
                 else { sb.Append(sens.ToString("0.###", inv)); }
+                sb.Append(",\"input\":").Append(input);
                 sb.Append(",\"points\":").Append(cf.Length);
                 sb.Append(",\"fmin\":").Append(cf[0].ToString("0.#", inv));
                 sb.Append(",\"fmax\":").Append(cf[cf.Length - 1].ToString("0.#", inv));
@@ -321,11 +390,95 @@ namespace Rta
             return cd[lo] + t * (cd[hi] - cd[lo]);
         }
 
-        // Current cal state for /rta.json and GET /cal.
-        static string CalInfoJson()
+        // ---------------- per-port settings that outlive a restart ----------------
+        // The cal files already persist (rta-cal.txt, rta-cal-<n>.txt). Weights and SPL alignment
+        // are just as much part of how the rig is set up, and losing them on every restart would
+        // silently change the average - the one number a tune gets fitted to. So they persist the
+        // same way: a plain text file next to rta.exe, one line per port, written by the HTTP
+        // thread (never the capture thread) and only when a value actually changed.
+
+        static string InputsFilePath()
         {
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rta-inputs.txt");
+        }
+
+        // Serialise the current weights/alignment. HTTP thread only.
+        static void PersistInputs()
+        {
+            try
+            {
+                double[] w = new double[MaxInputs];
+                double[] o = new double[MaxInputs];
+                lock (_lock)
+                {
+                    for (int p = 0; p < MaxInputs; p++) { w[p] = _inWeight[p]; o[p] = _inOffsetDb[p]; }
+                }
+                StringBuilder sb = new StringBuilder(512);
+                sb.Append("# rta multi-input settings - weight and SPL alignment per port.\r\n");
+                sb.Append("# Restored on start: 'input N weight W align DB'. W=0 keeps the trace but\r\n");
+                sb.Append("# leaves it out of the average. Only ports that differ from the default\r\n");
+                sb.Append("# (weight 1, align 0) are written.\r\n");
+                System.Globalization.NumberFormatInfo inv = CultureInfo.InvariantCulture.NumberFormat;
+                for (int p = 0; p < MaxInputs; p++)
+                {
+                    if (w[p] == 1.0 && o[p] == 0.0) { continue; }
+                    sb.Append("input ").Append(p + 1);
+                    sb.Append(" weight ").Append(w[p].ToString("0.###", inv));
+                    sb.Append(" align ").Append(o[p].ToString("0.###", inv));
+                    sb.Append("\r\n");
+                }
+                File.WriteAllText(InputsFilePath(), sb.ToString(), new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("rta: inputs persist failed: " + ex.Message);
+            }
+        }
+
+        // Read it back at start. Parsed line by line: one bad line cannot cost the rest.
+        static void LoadInputs()
+        {
+            try
+            {
+                string path = InputsFilePath();
+                if (!File.Exists(path)) { return; }
+                string[] lines = File.ReadAllLines(path);
+                int applied = 0;
+                lock (_lock)
+                {
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string ln = lines[i].Trim();
+                        if (ln.Length == 0 || ln[0] == '#') { continue; }
+                        string[] t = ln.Split(new char[] { ' ', '\t' },
+                                              StringSplitOptions.RemoveEmptyEntries);
+                        if (t.Length < 6) { continue; }
+                        if (t[0] != "input" || t[2] != "weight" || t[4] != "align") { continue; }
+                        int idx; double w, a;
+                        if (!int.TryParse(t[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out idx)) { continue; }
+                        if (idx < 1 || idx > MaxInputs) { continue; }
+                        if (!double.TryParse(t[3], NumberStyles.Float, CultureInfo.InvariantCulture, out w)) { continue; }
+                        if (!double.TryParse(t[5], NumberStyles.Float, CultureInfo.InvariantCulture, out a)) { continue; }
+                        _inWeight[idx - 1] = Math.Max(0.0, Math.Min(2.0, w));
+                        _inOffsetDb[idx - 1] = Math.Max(-60.0, Math.Min(60.0, a));
+                        applied++;
+                    }
+                }
+                Console.WriteLine("rta: inputs reload: " + applied + " port setting(s) from " +
+                                  Path.GetFileName(path));
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("rta: inputs reload failed: " + ex.Message);
+            }
+        }
+
+        // Current cal state for /rta.json and GET /cal.
+        static string CalInfoJson(int input)
+        {
+            int slot = Math.Max(0, Math.Min(MaxInputs - 1, input - 1));
             double[] cf; string name, serial;
-            lock (_lock) { cf = _calF; name = _calName; serial = _calSerial; }
+            lock (_lock) { cf = _calF[slot]; name = _calName[slot]; serial = _calSerial[slot]; }
             System.Globalization.NumberFormatInfo inv =
                 CultureInfo.InvariantCulture.NumberFormat;
             StringBuilder sb = new StringBuilder(256);
@@ -389,6 +542,159 @@ namespace Rta
             _restartReq = true;   // capture loop breaks, Main reopens immediately
             return "{\"ok\":true,\"requested\":" +
                    (target == 0xFFFFFFFF ? "\"default\"" : target.ToString()) + "}";
+        }
+
+        // GET /inputs                    - every input port with its level and its calibration
+        // GET /inputs?n=4                - capture 4 input ports at once (the device reopens)
+        // GET /inputs?weight=2:0.5       - weight of input 2 in the rms average (0 drops it)
+        // GET /inputs?align=2:-3.5       - SPL offset in dB for input 2
+        // GET /inputs?autoalign=1        - offset every input to match input 1's level
+        //
+        // The count is a real device property, not a display option: changing it reopens the
+        // capture device with that many channels. A device that cannot open N falls back to 2
+        // then 1, and `count` in the reply is what actually opened - never what was asked for.
+        static string InputsJson(string query)
+        {
+            System.Globalization.NumberFormatInfo inv =
+                CultureInfo.InvariantCulture.NumberFormat;
+
+            bool touched = false;              // did this request change a persisted value?
+            string n = QueryVal(query, "n");
+            if (!string.IsNullOrEmpty(n))
+            {
+                int want;
+                if (!int.TryParse(n, NumberStyles.Integer, CultureInfo.InvariantCulture, out want))
+                {
+                    return "{\"ok\":false,\"error\":\"need ?n=<1.." + MaxInputs + ">\"}";
+                }
+                want = Math.Max(1, Math.Min(MaxInputs, want));
+                if (want != _inCount)
+                {
+                    _inCount = want;
+                    lock (_lock) { _status = "switching to " + want + " input(s)..."; }
+                    _restartReq = true;   // capture loop breaks; Main reopens on the same device
+                }
+            }
+
+            string w = QueryVal(query, "weight");          // "<input>:<weight>"
+            if (!string.IsNullOrEmpty(w))
+            {
+                int idx; double val;
+                if (!ParsePair(w, out idx, out val))
+                {
+                    return "{\"ok\":false,\"error\":\"need ?weight=<input>:<0..2>\"}";
+                }
+                idx = Math.Max(1, Math.Min(MaxInputs, idx));
+                lock (_lock) { _inWeight[idx - 1] = Math.Max(0.0, Math.Min(2.0, val)); }
+                touched = true;
+            }
+
+            string a = QueryVal(query, "align");           // "<input>:<dB>"
+            if (!string.IsNullOrEmpty(a))
+            {
+                int idx; double val;
+                if (!ParsePair(a, out idx, out val))
+                {
+                    return "{\"ok\":false,\"error\":\"need ?align=<input>:<dB>\"}";
+                }
+                idx = Math.Max(1, Math.Min(MaxInputs, idx));
+                lock (_lock) { _inOffsetDb[idx - 1] = Math.Max(-60.0, Math.Min(60.0, val)); }
+                touched = true;
+            }
+
+            if (QueryVal(query, "autoalign") == "1")
+            {
+                lock (_lock)
+                {
+                    double r = _inLevelDb[0];
+                    for (int p = 1; p < Math.Max(1, _inLive); p++)
+                    {
+                        // A silent port gets no offset: aligning noise to a real measurement is
+                        // how a dead capsule ends up looking like a working one.
+                        if (_inLevelDb[p] <= -119.0) { continue; }
+                        _inOffsetDb[p] = Math.Max(-60.0, Math.Min(60.0, r - _inLevelDb[p]));
+                        touched = true;
+                    }
+                }
+            }
+
+            int live, asked;
+            string dev; int channels;
+            double[] lvl, pk, wt, off;
+            bool[] calOn; int[] calPts; string[] calSer;
+            lock (_lock)
+            {
+                asked = _inCount;
+                dev = _deviceName; channels = _channels;
+                live = Math.Max(1, Math.Min(MaxInputs, _inLive));
+                lvl = new double[live]; pk = new double[live];
+                wt = new double[live]; off = new double[live];
+                calOn = new bool[live]; calPts = new int[live]; calSer = new string[live];
+                for (int p = 0; p < live; p++)
+                {
+                    lvl[p] = _inLevelDb[p]; pk[p] = _inPeakLvl[p];
+                    wt[p] = _inWeight[p]; off[p] = _inOffsetDb[p];
+                    calOn[p] = _calF[p].Length > 0;
+                    calPts[p] = _calF[p].Length;
+                    calSer[p] = _calSerial[p];
+                }
+            }
+
+            // Only on a change: a status poll must not write a file 1x/s onto the SD card of
+            // whatever host this ends up running on.
+            if (touched) { PersistInputs(); }
+
+            StringBuilder sb = new StringBuilder(1024);
+            sb.Append("{\"ok\":true,\"count\":").Append(live);
+            sb.Append(",\"requested\":").Append(asked);
+            sb.Append(",\"max\":").Append(MaxInputs);
+            sb.Append(",\"avg\":\"rms-weighted\"");
+            sb.Append(",\"device\":\"").Append(JsonEscape(dev)).Append('"');
+            sb.Append(",\"channels\":").Append(channels);
+            sb.Append(",\"inputs\":[");
+            for (int p = 0; p < live; p++)
+            {
+                if (p > 0) { sb.Append(','); }
+                sb.Append("{\"i\":").Append(p + 1);
+                sb.Append(",\"ch\":").Append(p + 1);
+                sb.Append(",\"levelDb\":").Append(lvl[p].ToString("0.0", inv));
+                sb.Append(",\"peakDb\":").Append(pk[p].ToString("0.0", inv));
+                sb.Append(",\"weight\":").Append(wt[p].ToString("0.###", inv));
+                sb.Append(",\"offsetDb\":").Append(off[p].ToString("0.###", inv));
+                sb.Append(",\"silent\":").Append(lvl[p] <= -119.0 ? "true" : "false");
+                sb.Append(",\"calLoaded\":").Append(calOn[p] ? "true" : "false");
+                sb.Append(",\"calPoints\":").Append(calPts[p]);
+                sb.Append(",\"calSerial\":\"").Append(JsonEscape(calSer[p])).Append('"');
+                sb.Append('}');
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        // "<integer>:<double>" - the one argument shape /inputs uses, so a malformed value is a
+        // 400-shaped refusal instead of a silently ignored parameter.
+        static bool ParsePair(string s, out int idx, out double val)
+        {
+            idx = 1; val = 0.0;
+            int c = s.IndexOf(':');
+            if (c <= 0) { return false; }
+            if (!int.TryParse(s.Substring(0, c), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out idx)) { return false; }
+            return double.TryParse(s.Substring(c + 1), NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out val);
+        }
+
+        // Integer query value with a default (used by /cal?input=K).
+        static int IntQ(string q, string key, int dflt)
+        {
+            string v = QueryVal(q, key);
+            int v2;
+            if (string.IsNullOrEmpty(v) ||
+                !int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out v2))
+            {
+                return dflt;
+            }
+            return v2;
         }
 
         static string QueryVal(string query, string key)
@@ -467,6 +773,14 @@ namespace Rta
                 {
                     _devId = uint.Parse(args[++i], CultureInfo.InvariantCulture);
                 }
+                else if (args[i] == "--inputs" && i + 1 < args.Length)
+                {
+                    int n;
+                    if (int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out n))
+                    {
+                        _inCount = Math.Max(1, Math.Min(MaxInputs, n));
+                    }
+                }
                 else if (args[i] == "--rate" && i + 1 < args.Length)
                 {
                     rate = int.Parse(args[++i], CultureInfo.InvariantCulture);
@@ -507,18 +821,27 @@ namespace Rta
                 }
             }
 
-            // Auto-load a previously uploaded calibration file, so the correction is
-            // still applied after a restart ("the cal file is there" persists).
-            try
+            // Auto-load a previously uploaded calibration file PER INPUT, so the correction is
+            // still applied after a restart ("the cal file is there" persists). Input 1 reads the
+            // historical rta-cal.txt; inputs 2..N read rta-cal-<n>.txt next to it.
+            for (int p = 1; p <= MaxInputs; p++)
             {
-                string calPath = CalFilePath();
-                if (File.Exists(calPath))
+                try
                 {
-                    string res = LoadCalText(File.ReadAllText(calPath), Path.GetFileName(calPath), false);
-                    Console.WriteLine("rta: cal reload: " + res);
+                    string calPath = CalFilePath(p);
+                    if (!File.Exists(calPath)) { continue; }
+                    string res = LoadCalText(File.ReadAllText(calPath), Path.GetFileName(calPath), false, p);
+                    Console.WriteLine("rta: cal reload input " + p + ": " + res);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("rta: cal reload input " + p + " failed: " + ex.Message);
                 }
             }
-            catch (Exception ex) { Console.Error.WriteLine("rta: cal reload failed: " + ex.Message); }
+
+            // Per-port weights and SPL alignment, restored the same way the cal files are: a
+            // restart must not silently re-weight the average a tune was fitted to.
+            LoadInputs();
 
             // HTTP server thread: serves the in-memory snapshot on GET /rta.json.
             // The capture thread NEVER touches the filesystem - measured: writing the
@@ -574,11 +897,19 @@ namespace Rta
             int channels = 0;
             int lastErr = 0;
 
-            // Try 2-channel first (mics are usually stereo through the audio engine), then 1.
+            // Try the requested input count first, then the historical order (2-channel, then 1).
+            // A device that cannot open N channels may still open two, and a mono mic only opens
+            // one - the live input count is whatever actually opened, never what was asked for.
+            int[] want = new int[3];
+            int nWant = 0;
+            want[nWant++] = Math.Max(1, Math.Min(MaxInputs, _inCount));
+            if (want[0] != 2) { want[nWant++] = 2; }
+            want[nWant++] = 1;
             for (int r = 0; r < rates.Length && hwi == IntPtr.Zero; r++)
             {
-                for (int ch = 2; ch >= 1 && hwi == IntPtr.Zero; ch--)
+                for (int wi = 0; wi < nWant && hwi == IntPtr.Zero; wi++)
                 {
+                    int ch = want[wi];
                     WaveFormatEx fmt = new WaveFormatEx();
                     fmt.wFormatTag = (ushort)WAVE_FORMAT_PCM;
                     fmt.nChannels = (ushort)ch;
@@ -600,6 +931,17 @@ namespace Rta
             }
             _fs = fs;
             _channels = channels;
+
+            // How many inputs are live: never more than the channels the device really opened.
+            // Single-input mode on a stereo device keeps the historical L+R downmix, so a capture
+            // taken before multi-input existed reproduces exactly.
+            int live = Math.Min(channels, Math.Max(1, Math.Min(MaxInputs, _inCount)));
+            bool downmix = (live == 1 && channels >= 2);
+            lock (_lock)
+            {
+                _inLive = live;
+                for (int p = live; p < MaxInputs; p++) { _inLevelDb[p] = -120.0; }
+            }
 
             // Name the device from the HANDLE, not from what was asked for. waveInOpen(0xFFFFFFFF)
             // resolves the default itself and caps(0) is not necessarily its pick; a fixed index
@@ -657,9 +999,11 @@ namespace Rta
             // Fixed ring of the NEWEST FftSize samples. A growable queue would add 4096
             // per input buffer but only retire 2048 per analysis, hit capacity and start
             // dropping fresh audio (measured: analysis stalled near 1 Hz, stale data).
-            double[] ring = new double[FftSize];
+            double[][] rings = new double[live][];
+            for (int p = 0; p < live; p++) { rings[p] = new double[FftSize]; }
+            double[] accum = new double[live];
+            double[] tmpBands = new double[NumBands];
             int ringLen = 0, ringPos = 0;
-            double sampleAccum = 0.0;
             int sampleCount = 0;
             DateTime lastAnalysis = DateTime.UtcNow;
             DateTime lastDecay = DateTime.UtcNow;
@@ -693,17 +1037,27 @@ namespace Rta
                         byte* p = (byte*)hdrs[i].lpData;
                         for (int s = 0; s < n; s++)
                         {
-                            short l = (short)(p[s * bytesPerFrame] | (p[s * bytesPerFrame + 1] << 8));
-                            double v = l / 32768.0;
-                            if (channels == 2)
+                            int at = s * bytesPerFrame;
+                            if (downmix)
                             {
-                                short rgt = (short)(p[s * bytesPerFrame + 2] | (p[s * bytesPerFrame + 3] << 8));
-                                v = 0.5 * (v + rgt / 32768.0);
+                                short l = (short)(p[at] | (p[at + 1] << 8));
+                                short rgt = (short)(p[at + 2] | (p[at + 3] << 8));
+                                double v = 0.5 * (l / 32768.0 + rgt / 32768.0);
+                                rings[0][ringPos] = v;
+                                accum[0] += v * v;
                             }
-                            ring[ringPos] = v;
+                            else
+                            {
+                                for (int pch = 0; pch < live; pch++)
+                                {
+                                    short sv = (short)(p[at + pch * 2] | (p[at + pch * 2 + 1] << 8));
+                                    double v = sv / 32768.0;
+                                    rings[pch][ringPos] = v;
+                                    accum[pch] += v * v;
+                                }
+                            }
                             ringPos = (ringPos + 1) % FftSize;
                             if (ringLen < FftSize) { ringLen++; }
-                            sampleAccum += v * v;
                             sampleCount++;
                         }
                     }
@@ -722,23 +1076,63 @@ namespace Rta
                 // (buffer-done every 85 ms at 4096 frames/48k): a 100 ms gate here made
                 // the effective period 170 ms (~6 Hz, measured). 80 ms = every wake.
                 DateTime now = DateTime.UtcNow;
-                if ((now - lastAnalysis).TotalMilliseconds >= 80 && ringLen >= FftSize)
+                // One FFT per live input per pass. Eight 65536-point transforms is real work on a
+                // 7.8 GB laptop, so the pass gets longer as the input count grows rather than
+                // letting the capture loop fall behind buffers it has not re-armed yet.
+                int gateMs = live <= 2 ? 80 : (live <= 4 ? 120 : 200);
+                if ((now - lastAnalysis).TotalMilliseconds >= gateMs && ringLen >= FftSize)
                 {
-                    Analyze(ring, ringPos, re, im, mag, window, fs);
+                    for (int p = 0; p < live; p++)
+                    {
+                        double[] cf, cd;
+                        lock (_lock) { cf = _calF[p]; cd = _calDb[p]; }   // refs; upload swaps them
+                        Analyze(rings[p], ringPos, re, im, mag, window, fs, cf, cd, tmpBands);
+                        lock (_lock)
+                        {
+                            for (int k = 0; k < NumBands; k++) { _inBandDb[p][k] = tmpBands[k]; }
+                        }
+                    }
+                    lock (_lock)
+                    {
+                        AverageBandsLocked(live);      // weighted rms average -> _bandDb
+                        _frames++;
+                    }
                     lastAnalysis = now;
                 }
 
                 if (sampleCount > 0 && (now - lastDecay).TotalMilliseconds >= 200)
                 {
-                    double rmsDb = 10.0 * Math.Log10(sampleAccum / sampleCount + 1e-12);
                     double secs = (now - lastDecay).TotalSeconds;
                     bool holding = _hold;
                     double decay = holding ? HoldDecayDbPerSec : PeakDecayDbPerSec;
                     lock (_lock)
                     {
-                        _levelDb = rmsDb;
-                        if (rmsDb > _peakDb) { _peakDb = rmsDb; }
-                        else { _peakDb = Math.Max(rmsDb, _peakDb - decay * secs); }
+                        // Per input first: its own level and its own peak-hold, so one loud port
+                        // cannot hide a quiet one behind the average.
+                        for (int p = 0; p < live; p++)
+                        {
+                            double inDb = 10.0 * Math.Log10(accum[p] / sampleCount + 1e-12);
+                            _inLevelDb[p] = inDb;
+                            if (inDb > _inPeakLvl[p]) { _inPeakLvl[p] = inDb; }
+                            else { _inPeakLvl[p] = Math.Max(inDb, _inPeakLvl[p] - decay * secs); }
+                            for (int b = 0; b < NumBands; b++)
+                            {
+                                if (_inBandDb[p][b] > _inPeakDb[p][b]) { _inPeakDb[p][b] = _inBandDb[p][b]; }
+                                else
+                                {
+                                    _inPeakDb[p][b] = Math.Max(_inBandDb[p][b],
+                                        _inPeakDb[p][b] - decay * secs);
+                                }
+                            }
+                            accum[p] = 0.0;
+                        }
+
+                        // Then the one aggregate this rig already reads everywhere: the weighted
+                        // rms average, which is what REW Pro reports above the individual traces.
+                        double lvl = AverageLevelLocked(live);
+                        _levelDb = lvl;
+                        if (lvl > _peakDb) { _peakDb = lvl; }
+                        else { _peakDb = Math.Max(lvl, _peakDb - decay * secs); }
                         for (int b = 0; b < NumBands; b++)
                         {
                             if (_bandDb[b] > _bandPeakDb[b]) { _bandPeakDb[b] = _bandDb[b]; }
@@ -749,7 +1143,6 @@ namespace Rta
                             }
                         }
                     }
-                    sampleAccum = 0.0;
                     sampleCount = 0;
                     lastDecay = now;
                 }
@@ -852,8 +1245,12 @@ namespace Rta
 
         static int WaitOne(IntPtr h, int ms) { return WaitForSingleObject(h, ms); }
 
+        // One channel, one pass. The calibration of THAT input is passed in, so a mic array with
+        // a different cal file per element is corrected per element rather than with one shared
+        // curve - which is the whole point of the paid REW feature this mirrors.
         static void Analyze(double[] ring, int ringPos, double[] re, double[] im,
-                            double[] mag, double[] window, int fs)
+                            double[] mag, double[] window, int fs,
+                            double[] cf, double[] cd, double[] outDb)
         {
             // ring is full: the oldest sample sits at ringPos, newest just before it.
             for (int i = 0; i < FftSize; i++)
@@ -870,9 +1267,6 @@ namespace Rta
                 mag[i] = Math.Sqrt(re[i] * re[i] + im[i] * im[i]) / (FftSize / 4.0);
             }
 
-            double[] outDb = new double[NumBands];
-            double[] cf, cd;
-            lock (_lock) { cf = _calF; cd = _calDb; }   // snapshot refs; upload swaps them
             for (int k = 0; k < NumBands; k++)
             {
                 double c = BandCenter(k);
@@ -890,11 +1284,46 @@ namespace Rta
                 outDb[k] = Math.Max(-120.0, v + corr);  // REW convention: ADD the file's dB
             }
 
-            lock (_lock)
+            // Touches no shared state and allocates nothing per call: the caller copies outDb
+            // into the owning input's slot and averages afterwards.
+        }
+
+        // ---- the average: REW Pro's model in one formula -----------------------------
+        // Weighted rms average over the inputs of the per-input magnitude:
+        //    10*log10( sum(w * 10^((db + offset)/10)) / sum(w) )
+        // A weight of 0 removes an input from the average without discarding its trace - the same
+        // job the checkboxes in REW's Adjust average dialog do. The offset is the SPL alignment:
+        // a mic that sits 3 dB hotter is pulled down 3 dB before averaging, so a spatial average
+        // is not dominated by whichever capsule happened to be closest. Caller holds _lock.
+        static void AverageBandsLocked(int live)
+        {
+            for (int k = 0; k < NumBands; k++)
             {
-                for (int k = 0; k < NumBands; k++) { _bandDb[k] = outDb[k]; }
-                _frames++;
+                double sum = 0.0, wsum = 0.0;
+                for (int p = 0; p < live; p++)
+                {
+                    double w = _inWeight[p];
+                    if (w <= 0.0) { continue; }
+                    sum += w * Math.Pow(10.0, (_inBandDb[p][k] + _inOffsetDb[p]) / 10.0);
+                    wsum += w;
+                }
+                _bandDb[k] = (wsum > 0.0)
+                    ? Math.Max(-120.0, 10.0 * Math.Log10(sum / wsum))
+                    : -120.0;
             }
+        }
+
+        static double AverageLevelLocked(int live)
+        {
+            double sum = 0.0, wsum = 0.0;
+            for (int p = 0; p < live; p++)
+            {
+                double w = _inWeight[p];
+                if (w <= 0.0) { continue; }
+                sum += w * Math.Pow(10.0, (_inLevelDb[p] + _inOffsetDb[p]) / 10.0);
+                wsum += w;
+            }
+            return (wsum > 0.0) ? Math.Max(-120.0, 10.0 * Math.Log10(sum / wsum)) : -120.0;
         }
 
         // In-place iterative radix-2 Cooley-Tukey. FftSize is a power of two.
@@ -958,6 +1387,11 @@ namespace Rta
             string dev, status;
             int fs, ch;
             uint openIdx;
+            int live;
+            int inCount;
+            double[][] inBands, inPeaks, inCalF;
+            double[] inLvl, inPk, inW, inOff;
+            string[] inCalName, inSerial;
             lock (_lock)
             {
                 bands = (double[])_bandDb.Clone();
@@ -966,6 +1400,21 @@ namespace Rta
                 dev = _deviceName; status = _status; fs = _fs;
                 ch = _channels; openIdx = _openDevId;
                 loopMs = _loopMsAvg; loops = _loops; timeouts = _loopTimeouts;
+                inCount = _inCount;
+                live = Math.Max(1, Math.Min(MaxInputs, _inLive));
+                inBands = new double[live][]; inPeaks = new double[live][];
+                inCalF = new double[live][];
+                inLvl = new double[live]; inPk = new double[live];
+                inW = new double[live]; inOff = new double[live];
+                inCalName = new string[live]; inSerial = new string[live];
+                for (int p = 0; p < live; p++)
+                {
+                    inBands[p] = (double[])_inBandDb[p].Clone();
+                    inPeaks[p] = (double[])_inPeakDb[p].Clone();
+                    inLvl[p] = _inLevelDb[p]; inPk[p] = _inPeakLvl[p];
+                    inW[p] = _inWeight[p]; inOff[p] = _inOffsetDb[p];
+                    inCalF[p] = _calF[p]; inCalName[p] = _calName[p]; inSerial[p] = _calSerial[p];
+                }
             }
 
             StringBuilder sb = new StringBuilder(4096);
@@ -1005,7 +1454,40 @@ namespace Rta
                 sb.Append(",\"peak\":").Append(peaks[k].ToString("0.0", inv));
                 sb.Append('}');
             }
-            sb.Append("],\"cal\":{").Append(CalInfoJson()).Append("}}");
+            sb.Append("],\"cal\":{").Append(CalInfoJson(1)).Append('}');
+            // ---- multi-input: the same 241 bands PER PORT, plus the average already in `bands`
+            sb.Append(",\"inputCount\":").Append(live);
+            sb.Append(",\"inputsRequested\":").Append(inCount);
+            sb.Append(",\"maxInputs\":").Append(MaxInputs);
+            sb.Append(",\"avg\":\"rms-weighted\"");
+            sb.Append(",\"inputs\":[");
+            for (int p = 0; p < live; p++)
+            {
+                if (p > 0) { sb.Append(','); }
+                sb.Append("{\"i\":").Append(p + 1);
+                sb.Append(",\"ch\":").Append(p + 1);
+                sb.Append(",\"levelDb\":").Append(inLvl[p].ToString("0.0", inv));
+                sb.Append(",\"peakDb\":").Append(inPk[p].ToString("0.0", inv));
+                sb.Append(",\"weight\":").Append(inW[p].ToString("0.###", inv));
+                sb.Append(",\"offsetDb\":").Append(inOff[p].ToString("0.###", inv));
+                sb.Append(",\"silent\":").Append(inLvl[p] <= -119.0 ? "true" : "false");
+                sb.Append(",\"cal\":{\"loaded\":");
+                sb.Append(inCalF[p].Length > 0 ? "true" : "false");
+                sb.Append(",\"file\":\"").Append(JsonEscape(inCalName[p])).Append('"');
+                sb.Append(",\"serial\":\"").Append(JsonEscape(inSerial[p])).Append('"');
+                sb.Append(",\"points\":").Append(inCalF[p].Length).Append('}');
+                sb.Append(",\"bands\":[");
+                for (int k = 0; k < NumBands; k++)
+                {
+                    if (k > 0) { sb.Append(','); }
+                    sb.Append("{\"f\":").Append(BandCenter(k).ToString("0.#", inv));
+                    sb.Append(",\"db\":").Append(inBands[p][k].ToString("0.0", inv));
+                    sb.Append(",\"peak\":").Append(inPeaks[p][k].ToString("0.0", inv));
+                    sb.Append('}');
+                }
+                sb.Append("]}");
+            }
+            sb.Append("]}");
             return sb.ToString();
         }
 
@@ -1118,23 +1600,26 @@ namespace Rta
             else if (path == "/devices") { outJson = DevicesJson(); }
             else if (path == "/device") { outJson = SwitchDeviceJson(q); }
             else if (path == "/hold") { outJson = HoldJson(q); }
+            else if (path == "/inputs") { outJson = InputsJson(q); }
             else if (path == "/cal" && method == "POST")
             {
                 string name = QueryVal(q, "name");
                 if (string.IsNullOrEmpty(name)) { name = "uploaded-cal.txt"; }
-                outJson = LoadCalText(bodyText, name, true);
+                outJson = LoadCalText(bodyText, name, true, IntQ(q, "input", 1));
                 if (!outJson.Contains("\"ok\":true")) { status = "422 Unprocessable Entity"; }
             }
             else if (path == "/cal")
             {
-                outJson = "{\"ok\":true," + CalInfoJson() + "}";
+                int inp = IntQ(q, "input", 1);
+                outJson = "{\"ok\":true,\"input\":" + inp + "," + CalInfoJson(inp) + "}";
             }
             else if (path == "/")
             {
-                outJson = "{\"service\":\"ds18-rta\",\"get\":[\"/rta.json\",\"/devices\",\"/cal\",\"/hold\"]," +
-                          "\"post\":[\"/cal?name=<file>.txt\"]," +
+                outJson = "{\"service\":\"ds18-rta\",\"get\":[\"/rta.json\",\"/devices\",\"/cal\",\"/hold\",\"/inputs\"]," +
+                          "\"post\":[\"/cal?name=<file>.txt[&input=K]\"]," +
                           "\"query\":{\"/device\":\"n=<index>|default\"," +
-                          "\"/hold\":\"on=1|0\",\"/hold?reset=1\":\"clear the held peaks\"}}";
+                          "\"/hold\":\"on=1|0\",\"/hold?reset=1\":\"clear the held peaks\"," +
+                          "\"/inputs\":\"n=<1..8> | weight=<i>:<w> | align=<i>:<dB> | autoalign=1\"}}";
             }
             else
             {

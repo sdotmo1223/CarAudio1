@@ -52,7 +52,7 @@ $lines = @(
     "/r:`"$usb`"",
     "/out:`"$out`""
 )
-foreach ($f in @('Protocol.cs', 'DspMath.cs', 'DspClient.cs', 'BridgeServer.cs', 'Program.cs')) {
+foreach ($f in @('Protocol.cs', 'DspMath.cs', 'DspClient.cs', 'BridgeServer.cs', 'TuneModel.cs', 'TuneApply.cs', 'Program.cs')) {
     $lines += "`"" + (Join-Path $src $f) + "`""
 }
 

@@ -13,7 +13,7 @@ namespace DreTunes
         public const int Rail = 152;
         public const int Header = 86;
 
-        public static readonly string[] Nav = { "Tune", "Library", "Measurements", "Rig", "Showcase" };
+        public static readonly string[] Nav = { "Tune", "Library", "Measurements", "Rig", "Showcase", "Inputs" };
 
         public static readonly string[] Blurb =
         {
@@ -21,7 +21,8 @@ namespace DreTunes
             "Every tune on disk, what it is, and a swap you can prove.",
             "What was measured, what was fitted, and what the fit predicts.",
             "Readiness, crossovers, revert points, and what is still unproven.",
-            "Ninety seconds, start to finish, with no destructive write."
+            "Ninety seconds, start to finish, with no destructive write.",
+            "Several ports at once, each with its own calibration, and the average across them."
         };
 
         public static Rectangle Content(int w, int h)
@@ -203,7 +204,8 @@ namespace DreTunes
                 case 1: SurfaceLibrary.Paint(_s, _ui, content); break;
                 case 2: SurfaceMeasure.Paint(_s, _ui, content); break;
                 case 3: SurfaceRig.Paint(_s, _ui, content); break;
-                default: SurfaceShowcase.Paint(_s, _ui, content); break;
+                case 4: SurfaceShowcase.Paint(_s, _ui, content); break;
+                default: SurfaceInputs.Paint(_s, _ui, content); break;
             }
 
             g.Restore(st);
@@ -252,12 +254,27 @@ namespace DreTunes
             else memLine = _s.Rig.Mem >= 0 ? "memory " + (_s.Rig.Mem + 1) + " playing" : "memory unknown";
             _ui.Text(memLine, Theme.F(11.5f), _s.Rig.DeviceLive ? Theme.Dim : Theme.Muted,
                      24, fy + 22, 124, 18);
-            _ui.Text("bridge :8585", Theme.F(11.5f),
-                     _s.Rig.BridgeUp ? Theme.Dim : Theme.Bad, 24, fy + 42, 118, 18);
-            _ui.Text(_s.Rig.RtaUp ? "rta :8586" : "rta down", Theme.F(11.5f),
-                     _s.Rig.RtaUp ? Theme.Dim : Theme.Muted, 24, fy + 62, 118, 18);
+            // The address is printed as it was configured: a rig reached over the LAN says so on
+            // the one line that is always on screen, instead of claiming a local process it does
+            // not have.
+            bool lan = _s.Rig.Api.Remote;
+            bool micLan = _s.Rig.Api.RtaRemote;
+            string hostWord = _s.Rig.Api.HostLabel;
+            _ui.Text(lan ? "bridge " + hostWord : "bridge :8585", Theme.F(11.5f),
+                     _s.Rig.BridgeUp ? Theme.Dim : Theme.Bad, 24, fy + 42, 126, 18);
+            // The RTA is its own address: it can be on this laptop while the bridge is at the amp.
+            _ui.Text(!_s.Rig.RtaUp ? "rta down"
+                                   : (micLan ? "rta " + _s.Rig.Api.RtaLabel : "rta :8586"),
+                     Theme.F(11.5f), _s.Rig.RtaUp ? Theme.Dim : Theme.Muted, 24, fy + 62, 126, 18);
 
-            _ui.Text("v1.0 \u00b7 offline", Theme.F(10.5f), Theme.Muted, 24, logical.Height - 30, 110, 16);
+            // The rail is 126 px wide; the badge above already names a remote mic, so the footer
+            // stays short enough to fit rather than repeating the address and clipping.
+            string place;
+            if (lan) place = "LAN " + hostWord;
+            else if (micLan) place = "mic LAN";
+            else place = "offline";
+            _ui.Text("v1.0 \u00b7 " + place,
+                     Theme.F(10.5f), Theme.Muted, 24, logical.Height - 30, 126, 16);
         }
 
         private void PaintHeader(Size logical)
@@ -279,6 +296,23 @@ namespace DreTunes
             int cw = (int)Math.Ceiling(_ui.Measure(clock, fc).Width) + 4;
             _ui.TextAt(clock, fc, Theme.Muted, new Rectangle(cx - cw, 14, cw, 20), "r");
             cx -= cw + 16;
+
+            if (_s.Rig.Api.Remote)
+            {
+                string wl = "LAN " + _s.Rig.Api.HostLabel;
+                int ww = BadgeWidth(_ui, wl);
+                _ui.Badge(cx - ww, 13, wl, Theme.Accent);
+                cx -= ww + 8;
+            }
+            else if (_s.Rig.Api.RtaRemote)
+            {
+                // Bridge local, mic on the LAN: the one thing this window must not imply is that
+                // the microphone is plugged in here.
+                string wl = "MIC LAN " + _s.Rig.Api.RtaLabel;
+                int ww = BadgeWidth(_ui, wl);
+                _ui.Badge(cx - ww, 13, wl, Theme.Accent);
+                cx -= ww + 8;
+            }
 
             int level;
             string word;
@@ -314,7 +348,7 @@ namespace DreTunes
             else if (_s.Rig.BridgeUp)
                 right = "last device read " + Chrome.Ago(_s.Rig.StatusAt);
             else
-                right = "no bridge on 127.0.0.1:8585";
+                right = "no bridge on " + _s.Rig.Api.HostLabel;
             _ui.TextAt(right, Theme.F(11.5f), _s.Rig.Muted ? Theme.Warn : Theme.Dim,
                        new Rectangle(Chrome.Rail + 600, 46, logical.Width - Chrome.Rail - 624, 20), "r");
 
@@ -359,7 +393,7 @@ namespace DreTunes
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
-            if (e.KeyCode >= Keys.D1 && e.KeyCode <= Keys.D5)
+            if (e.KeyCode >= Keys.D1 && e.KeyCode <= Keys.D6)
             {
                 _s.Surface = e.KeyCode - Keys.D1;
                 _s.Note("view: " + Chrome.Nav[_s.Surface]);

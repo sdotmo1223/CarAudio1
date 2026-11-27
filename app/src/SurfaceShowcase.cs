@@ -96,13 +96,16 @@ namespace DreTunes
 
         private static void StepRig(AppState s, Ui ui, Rectangle r)
         {
-            Lead(ui, r, Titles[0],
-                 "One window, offline, against 127.0.0.1. It starts the bridge and the RTA itself, " +
-                 "and it never renders a value without the time it was read.");
+            Lead(ui, r, Titles[0], s.Rig.Api.Remote
+                 ? ("One window, against the rig at " + s.Rig.Api.HostLabel + ". Nothing is started " +
+                    "here - the bridge on that host is another machine's process - and no value is " +
+                    "rendered without the time it was read.")
+                 : "One window, offline, against 127.0.0.1. It starts the bridge and the RTA itself, " +
+                   "and it never renders a value without the time it was read.");
 
             int x = r.X + 400;
             int y = r.Y + 40;
-            Live(ui, x, y, "Bridge :8585", s.Rig.BridgeUp ? "answering" : "down",
+            Live(ui, x, y, "Bridge " + s.Rig.Api.HostLabel, s.Rig.BridgeUp ? "answering" : "down",
                  s.Rig.BridgeUp ? Theme.Ok : Theme.Bad); y += 30;
             Live(ui, x, y, "Amplifier", s.Rig.DeviceStateWord,
                  s.Rig.DeviceLive ? Theme.Ok : Theme.Warn); y += 30;

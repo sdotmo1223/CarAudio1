@@ -204,7 +204,7 @@ namespace Ds18Bridge
                 return "Access denied binding http://*:" + port + "/. Run this once from an "
                      + "elevated prompt to allow non-admin listening:\n"
                      + "  netsh http add urlacl url=http://*:" + port + "/ user=Everyone\n"
-                     + "or start the bridge with --admin.";
+                     + "or run the bridge from an elevated prompt, which grants it directly.";
             }
             return "listener start failed: " + ex.Message;
         }
@@ -329,6 +329,10 @@ namespace Ds18Bridge
 
         private void HandleApi(HttpListenerContext ctx, string path)
         {
+            // /api/tune carries an .idsp in the raw body, so it must be handled before ReadBody:
+            // that would parse the stream as JSON and consume the bytes.
+            if (path == "/api/tune") { DoTuneUpload(ctx); return; }
+
             Dictionary<string, object> body = ReadBody(ctx);
 
             switch (path)
@@ -509,6 +513,138 @@ namespace Ds18Bridge
             catch (Exception ex)
             {
                 WriteJson(ctx.Response, 200, Err(ex.Message));
+            }
+        }
+
+        /// <summary>
+        /// POST /api/tune?name=x.idsp[&mem=N][&ack=1] - upload an .idsp and apply it, because the
+        /// phone has no other way to hand a tune to the amplifier.
+        ///
+        /// The body is the file itself (raw bytes), not multipart and not JSON: the phone page
+        /// only has to fetch(url, {method:"POST", body: file}). The bytes are stored in the served
+        /// tunes folder first, so a refused apply still leaves the file in the library for review,
+        /// then handed to TuneApply - the same snapshot / write / read back / diff / verdict
+        /// sequence the desktop app runs, and the same verdict words.
+        ///
+        /// Refusals are HTTP 200 with {"ok":false,...}, like every other endpoint here: the page
+        /// checks a field, not a status code.
+        /// </summary>
+        private void DoTuneUpload(HttpListenerContext ctx)
+        {
+            if (ctx.Request.HttpMethod != "POST")
+            {
+                WriteJson(ctx.Response, 200, Err("POST the .idsp bytes in the request body"));
+                return;
+            }
+
+            string name = ctx.Request.QueryString["name"];
+            if (string.IsNullOrEmpty(name)) name = ctx.Request.Headers["X-Tune-Name"];
+            name = TuneName(name);
+            if (name == null)
+            {
+                WriteJson(ctx.Response, 200, Err("name must be a plain .idsp filename, with no folders"));
+                return;
+            }
+
+            byte[] bytes = ReadRawBody(ctx.Request, TuneApply.MaxUpload);
+            if (bytes == null)
+            {
+                WriteJson(ctx.Response, 200, Err("upload too large - the limit is " +
+                                                 (TuneApply.MaxUpload / 1024) + " KB, and an .idsp is a few hundred"));
+                return;
+            }
+            if (bytes.Length == 0)
+            {
+                WriteJson(ctx.Response, 200, Err("empty upload - send the .idsp as the request body"));
+                return;
+            }
+
+            IdspTune tune;
+            try { tune = IdspTune.Parse(bytes, name); }
+            catch (Exception ex)
+            {
+                WriteJson(ctx.Response, 200, Err("not a usable .idsp: " + ex.Message));
+                return;
+            }
+
+            string path;
+            try
+            {
+                path = TunePath(name);
+                File.WriteAllBytes(path, bytes);
+            }
+            catch (Exception ex)
+            {
+                WriteJson(ctx.Response, 200, Err("could not store the tune: " + ex.Message));
+                return;
+            }
+
+            int mem = -1;
+            string memArg = ctx.Request.QueryString["mem"];
+            int parsed;
+            if (!string.IsNullOrEmpty(memArg) && int.TryParse(memArg, out parsed))
+            {
+                mem = Math.Max(0, Math.Min(3, parsed));
+            }
+            bool ack = ctx.Request.QueryString["ack"] == "1";
+
+            // Call back on the authority THIS request arrived on, not on 127.0.0.1: http.sys
+            // binds either the wildcard prefix or localhost alone (the no-elevation fallback),
+            // and a hardcoded address is a 400 "Invalid Hostname" under the fallback. Whatever
+            // the caller used is by definition an authority this listener answers.
+            string self = ctx.Request.Url.GetLeftPart(UriPartial.Authority);
+            string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
+            TuneApply apply = new TuneApply(self, root);
+            Dictionary<string, object> result = apply.Run(tune, mem, ack);
+            result["file"] = name;
+            result["bytes"] = bytes.Length;
+            result["stored"] = Path.GetFileName(path);
+            WriteJson(ctx.Response, 200, result);
+        }
+
+        /// <summary>A plain .idsp filename inside the served tunes folder, or null if it is not one.</summary>
+        private static string TuneName(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+            {
+                return "upload-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".idsp";
+            }
+            string n = raw.Trim();
+            if (n.Length == 0 || n.Length > 128) return null;
+            if (n.IndexOf('\\') >= 0 || n.IndexOf('/') >= 0 || n.IndexOf(':') >= 0) return null;
+            if (n.StartsWith(".")) return null;
+            if (!n.EndsWith(".idsp", StringComparison.OrdinalIgnoreCase)) n += ".idsp";
+            return n;
+        }
+
+        /// <summary>The same containment rule /api/tunes/delete uses: never outside the tunes folder.</summary>
+        private string TunePath(string name)
+        {
+            string dir = Path.GetFullPath(_webRoot);
+            string path = Path.GetFullPath(Path.Combine(dir, name));
+            string prefix = dir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException("refusing to write outside the tunes folder");
+            }
+            return path;
+        }
+
+        /// <summary>Raw body bytes with a hard cap; null when the request exceeds it.</summary>
+        private static byte[] ReadRawBody(HttpListenerRequest req, int max)
+        {
+            if (req.ContentLength64 > max) return null;
+            using (Stream s = req.InputStream)
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (ms.Length + n > max) return null;
+                    ms.Write(buf, 0, n);
+                }
+                return ms.ToArray();
             }
         }
 

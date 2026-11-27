@@ -27,8 +27,29 @@ Double-click **`DreTunes App.lnk`** (in this folder or on the Desktop), or run
   background only if they are down, so a cold start never shows a black screen for 25 s.
 - Nothing is stopped on exit: the bridge also serves the phone page, and killing it would
   break the surface this app must not break.
-- Offline. It never resolves a hostname; the only addresses are `127.0.0.1:8585` and
-  `127.0.0.1:8586`.
+- Offline **by default**: the addresses are `127.0.0.1:8585` and `127.0.0.1:8586`, and no
+  hostname is resolved.
+- **A tune can arrive as a file.** `POST /api/tune?name=x.idsp` on the bridge takes the `.idsp`
+  as the raw body and applies it through the same snapshot → write → read back → diff →
+  verdict sequence as the swap engine, with the same tolerances and the same verdict words, so
+  a phone can hand over a finished tune without the laptop. The phone page's control is in the
+  Tunes tab (*Send a tune to the amplifier*); the older *Choose .idsp file* above it still parses
+  in the browser and writes from the page, so it can never report a device verdict. The parser
+  and comparators are `src/TuneModel.cs`, compiled into both binaries so `--selftest` covers them.
+- **Wireless is a host, not a protocol.** The amplifier's control link is USB bulk
+  (`VID 0x1483 / PID 0x1095`, EP1 OUT/IN) and its Bluetooth is an *audio input source*, not a
+  control channel — so there is no Bluetooth tuning path to integrate. The wireless route is a
+  host left at the amplifier (a Pi or any small box running the same bridge) reached over the
+  LAN: `DreTunes.exe --host 192.168.1.50`, or a line in
+  `%LOCALAPPDATA%\DreTunes\host.txt` (bridge on 8585, RTA on 8586; `--host h:9000` shifts both).
+  When a host is set the app starts nothing locally, and the rail and header say `LAN <host>`
+  so a remote rig is never dressed up as a local one. **Bringing that host up is
+  `DSB/WIRELESS-HOST.md`** — power, driver, firewall, fixed address, and the phone-only check.
+- **The microphone has its own address.** `--rta-host 127.0.0.1` keeps the RTA on this laptop
+  while the bridge sits at the amplifier (`--host 10.0.0.5 --rta-host 127.0.0.1`), or
+  `%LOCALAPPDATA%\DreTunes\rta-host.txt` holds it without arguments. The rail prints each
+  daemon's own address and the badge says `MIC LAN <host>` when only the mic is remote; the
+  app never starts a daemon whose address is off this machine.
 - The window opens maximised and paints into a 1366×730 logical canvas scaled once by the
   real DPI. The layout was designed against this laptop's actual 1366×768 screen.
 
@@ -66,7 +87,7 @@ The sources are written to **C# 5** because that compiler predates string interp
 There are no external assemblies. JSON and `.idsp` parsing are in-repo (`src\Json.cs`,
 `src\TuneFile.cs`) so there is no `JavaScriptSerializer` dependency and no schema guesswork.
 
-## The five surfaces
+## The six surfaces
 
 | Surface | What it is for |
 |---|---|
@@ -75,6 +96,7 @@ There are no external assemblies. JSON and `.idsp` parsing are in-repo (`src\Jso
 | **Measurements** | The capture runs on disk, one channel at a time, absolute dBFS on the 1/6-octave grid; the correction a tune carries; and the narrow-band / copied-filter analysis. |
 | **Rig** | `doctor.ps1`'s verdict and rows verbatim, the four gates, revert points, and the list of what is still unproven. |
 | **Showcase** | Six steps, start to finish, with no manual step and **no destructive write** — every claim on it is drawn from the same state the other surfaces use. |
+| **Inputs** | Multi-input capture — the ability REW gates behind its paid Pro upgrade. Several input ports recorded in one pass, each with its own calibration file, its own level and its own trace, plus the weighted rms average across them (weights and SPL alignment editable per port). The count shown is what the device actually opened; the request is shown beside it when the two disagree. |
 
 Nothing auto-plays. The Showcase tour advances only when you press *Play tour*.
 

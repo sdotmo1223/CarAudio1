@@ -289,8 +289,8 @@ namespace DreTunes
             d["delayMs"] = delay;
             d["mute"] = mute;
             d["revert"] = revert;
-            d["restore"] = "POST gainDb/delayMs/mute/revert with mem and outPathCount to " +
-                           "http://127.0.0.1:8585/api/output. This is a command-11 block only: " +
+            d["restore"] = "POST gainDb/delayMs/mute/revert with mem and outPathCount to the " +
+                           "bridge's /api/output. This is a command-11 block only: " +
                            "it carries no EQ bands, so do not hand it to apply-tune.ps1 -Restore.";
 
             string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);

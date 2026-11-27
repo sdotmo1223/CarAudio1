@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 
 namespace DreTunes
@@ -90,6 +91,14 @@ namespace DreTunes
         public int CalPoints;
         public double CalFrom, CalTo;
         public DateTime RtaAt = DateTime.MinValue;
+
+        // ---- multi-input capture (the daemon's REW-Pro-class ability): one row per port
+        public int MicInputCount = 1;
+        public int MicInputsRequested = 1;
+        public List<MicInput> MicInputs = new List<MicInput>();
+        /// <summary>The published weighted rms average across the ports - what `bands` always was.</summary>
+        public double[] RtaHz;
+        public double[] RtaDb;
 
         public string LastAction = "";
         public DateTime LastActionAt = DateTime.MinValue;
@@ -261,6 +270,62 @@ namespace DreTunes
                     MicLevel = Json.D(d, "levelDb", -120);
                     MicDrift = Json.S(d, "devDrift", "");
                     MicIdx = Json.I(d, "devOpenIdx", -1);
+
+                    // ---- multi-input: per-port level, calibration, weight, offset and trace
+                    MicInputCount = Json.I(d, "inputCount", 1);
+                    MicInputsRequested = Json.I(d, "inputsRequested", MicInputCount);
+                    List<object> ins = Json.Arr(Json.Get(d, "inputs"));
+                    List<MicInput> parsed = new List<MicInput>();
+                    if (ins != null)
+                    {
+                        for (int i = 0; i < ins.Count; i++)
+                        {
+                            Dictionary<string, object> o = Json.Obj(ins[i]);
+                            if (o == null) { continue; }
+                            MicInput mi = new MicInput();
+                            mi.Index = Json.I(o, "i", i + 1);
+                            mi.Ch = Json.I(o, "ch", i + 1);
+                            mi.LevelDb = Json.D(o, "levelDb", -120);
+                            mi.PeakDb = Json.D(o, "peakDb", -120);
+                            mi.Weight = Json.D(o, "weight", 1);
+                            mi.OffsetDb = Json.D(o, "offsetDb", 0);
+                            mi.Silent = Json.B(o, "silent", false);
+                            mi.CalLoaded = Json.B(o, "calLoaded", false);
+                            mi.CalPoints = Json.I(o, "calPoints", 0);
+                            List<object> bs = Json.Arr(Json.Get(o, "bands"));
+                            if (bs != null && bs.Count > 1)
+                            {
+                                double[] hz = new double[bs.Count];
+                                double[] db = new double[bs.Count];
+                                for (int b = 0; b < bs.Count; b++)
+                                {
+                                    Dictionary<string, object> band = Json.Obj(bs[b]);
+                                    hz[b] = Json.D(band, "f", 0);
+                                    db[b] = Json.D(band, "db", -120);
+                                }
+                                mi.Hz = hz;
+                                mi.Db = db;
+                            }
+                            parsed.Add(mi);
+                        }
+                    }
+                    MicInputs = parsed;
+
+                    // the average the rest of the app already draws
+                    List<object> avgBands = Json.Arr(Json.Get(d, "bands"));
+                    if (avgBands != null && avgBands.Count > 1)
+                    {
+                        double[] hz = new double[avgBands.Count];
+                        double[] db = new double[avgBands.Count];
+                        for (int b = 0; b < avgBands.Count; b++)
+                        {
+                            Dictionary<string, object> band = Json.Obj(avgBands[b]);
+                            hz[b] = Json.D(band, "f", 0);
+                            db[b] = Json.D(band, "db", -120);
+                        }
+                        RtaHz = hz;
+                        RtaDb = db;
+                    }
                     Dictionary<string, object> cal = Json.Obj(Json.Get(d, "cal"));
                     CalLoaded = Json.B(cal, "loaded", false);
                     CalSerial = Json.S(cal, "serial", "");
@@ -273,6 +338,87 @@ namespace DreTunes
             catch (ApiException)
             {
                 lock (_lock) { RtaUp = false; }
+            }
+        }
+
+        // ------------------------------------------------------------------ multi-input control
+
+        /// <summary>
+        /// Open N input ports at once. rta.exe reopens the capture device with that many channels,
+        /// and the count that comes back is what the device actually opened: a stereo laptop array
+        /// cannot become four microphones by asking, and this method reports the difference instead
+        /// of pretending the request was the result.
+        /// </summary>
+        public string SetInputCount(int n)
+        {
+            if (n < 1) { n = 1; }
+            if (n > 8) { n = 8; }
+            try
+            {
+                Dictionary<string, object> d = Api.GetRta("/inputs?n=" + n, 6000);
+                if (!Json.B(d, "ok", false))
+                {
+                    string err = Json.S(d, "error", "refused");
+                    Note("input count not changed: " + err);
+                    return err;
+                }
+                int got = Json.I(d, "count", 0);
+                string msg = "asked for " + n + " input(s); the device opened " + got;
+                Note(msg);
+                PollRta();
+                return msg;
+            }
+            catch (ApiException ex)
+            {
+                Note("input count not changed: " + ex.Message);
+                return ex.Message;
+            }
+        }
+
+        /// <summary>Weight of one port in the rms average. 0 removes it from the average only.</summary>
+        public string SetInputWeight(int index, double weight)
+        {
+            if (weight < 0.0) { weight = 0.0; }
+            if (weight > 2.0) { weight = 2.0; }
+            try
+            {
+                Dictionary<string, object> d = Api.GetRta("/inputs?weight=" + index + ":" +
+                    weight.ToString("0.###", CultureInfo.InvariantCulture), 5000);
+                string msg = Json.B(d, "ok", false)
+                    ? "input " + index + " weight " + weight.ToString("0.###", CultureInfo.InvariantCulture)
+                    : Json.S(d, "error", "refused");
+                Note(msg);
+                PollRta();
+                return msg;
+            }
+            catch (ApiException ex)
+            {
+                Note("weight not changed: " + ex.Message);
+                return ex.Message;
+            }
+        }
+
+        /// <summary>
+        /// SPL alignment: offset every port so its broadband level matches port 1 before the
+        /// average. REW calls this level alignment; without it a spatial average is dominated by
+        /// whichever capsule sits closest to the driver.
+        /// </summary>
+        public string AlignInputs()
+        {
+            try
+            {
+                Dictionary<string, object> d = Api.GetRta("/inputs?autoalign=1", 5000);
+                string msg = Json.B(d, "ok", false)
+                    ? "levels aligned to input 1 (one pass; re-run after moving a mic)"
+                    : Json.S(d, "error", "refused");
+                Note(msg);
+                PollRta();
+                return msg;
+            }
+            catch (ApiException ex)
+            {
+                Note("alignment failed: " + ex.Message);
+                return ex.Message;
             }
         }
 
