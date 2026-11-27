@@ -19,6 +19,7 @@ the raw data stay where they are, in the project tree — the table at the botto
 | 3 | **`TUNE-PLAYBOOK.md`** | the procedure, end to end: path map, hard limits, measurement validity, how to fit and write and verify a tune | before touching any tune |
 | 4 | **`TUNING-BRIEF.md`** | the same job written as a brief for somebody taking it on cold, with the work plan in phases | before proposing a plan |
 | 5 | **`EQUIPMENT.md`** | the *why* — what is actually in the car and why the limits are what they are | when a number needs a reason |
+| 6 | **`HANDOFF.md`** | the toolchain as it stands: what is proven versus assumed, 15 coded open issues, and what to challenge next — written to be handed to a reviewer | before changing code, or when reviewing somebody else's |
 
 Do not read everything else up front. `STATE.md` is the dated log (consult, don't read),
 `DECISIONS.md` is short and worth a skim, and the rest are reports and references.
